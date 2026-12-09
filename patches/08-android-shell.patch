@@ -1,0 +1,297 @@
+diff --git a/android-shell/app/src/main/AndroidManifest.xml b/android-shell/app/src/main/AndroidManifest.xml
+index 15e25e2..f935d59 100644
+--- a/android-shell/app/src/main/AndroidManifest.xml
++++ b/android-shell/app/src/main/AndroidManifest.xml
+@@ -7,7 +7,20 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++    <!-- 定时醒来：到点叫醒自己（精确闹钟拿不到时自动退化成不精确） -->
++    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
++    <!-- 手机控制：按名字找 App（打开微信/小红书之类） -->
++    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
++    <!-- 文件与终端：读写整台手机的存储（下载 / Documents / 相册）。安卓 11+ 需要在系统设置里单独打开。 -->
++    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.VIBRATE" />
++    <!-- 蓝牙直连（含羞抱春）：不扫描，只按地址连，所以不需要定位权限 -->
++    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
++    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
++    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
++    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
++    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+     <!-- 通话按住说话/语音条录音、视频通话摄像头（WebView getUserMedia 需要壳侧转授） -->
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+@@ -53,6 +66,30 @@
+             android:exported="false"
+             android:foregroundServiceType="dataSync" />
+ 
++        <service
++            android:name=".WakeService"
++            android:exported="false"
++            android:foregroundServiceType="dataSync" />
++
++        <receiver
++            android:name=".WakeAlarmReceiver"
++            android:exported="false" />
++
++        <!-- 手机控制（无障碍）：读屏 + 点击 + 滑动 + 截图。需要在系统设置里手动开启。 -->
++        <service
++            android:name=".DeviceControlService"
++            android:exported="false"
++            android:label="@string/accessibility_label"
++            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
++            <intent-filter>
++                <action android:name="android.accessibilityservice.AccessibilityService" />
++            </intent-filter>
++            <meta-data
++                android:name="android.accessibilityservice"
++                android:resource="@xml/accessibility_service_config" />
++        </service>
++
++
+         <receiver
+             android:name=".BootReceiver"
+             android:exported="true">
+diff --git a/android-shell/app/src/main/java/app/floatphone/shell/MainActivity.kt b/android-shell/app/src/main/java/app/floatphone/shell/MainActivity.kt
+index 4a4346b..f8981b4 100644
+--- a/android-shell/app/src/main/java/app/floatphone/shell/MainActivity.kt
++++ b/android-shell/app/src/main/java/app/floatphone/shell/MainActivity.kt
+@@ -41,6 +41,8 @@ class MainActivity : AppCompatActivity() {
+     }
+ 
+     private lateinit var webView: WebView
++    private lateinit var ble: BleController
++    private lateinit var fileBridge: FileBridge
+     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+ 
+     private val fileChooserLauncher = registerForActivityResult(
+@@ -52,6 +54,14 @@ class MainActivity : AppCompatActivity() {
+         callback.onReceiveValue(if (data != null) arrayOf(data) else emptyArray())
+     }
+ 
++    // 蓝牙授权：网页侧调 bleConnect() 时若还没授权，先弹系统授权框，拿到后自动接着连。
++    private val blePermissionLauncher = registerForActivityResult(
++        ActivityResultContracts.RequestMultiplePermissions()
++    ) { _ ->
++        if (BleController.hasPermissions(this)) {
++            Thread { runCatching { ble.connect() } }.start()
++        }
++    }
+     private val notifPermissionLauncher = registerForActivityResult(
+         ActivityResultContracts.RequestPermission()
+     ) { granted ->
+@@ -91,6 +101,8 @@ class MainActivity : AppCompatActivity() {
+         volumeControlStream = AudioManager.STREAM_MUSIC
+ 
+         webView = WebView(this)
++        ble = BleController(this)
++        fileBridge = FileBridge(this)
+         setContentView(webView)
+ 
+         webView.settings.apply {
+@@ -243,5 +255,166 @@ class MainActivity : AppCompatActivity() {
+                 )
+             }
+         }
++        // ── 蓝牙直连（含羞抱春）──────────────────────────────
++        // 网页层只负责「发哪串字节、隔多久」，连接与定时播放都在原生侧，
++        // 页面切到后台被节流也不影响正在跑的编排。
++
++        @JavascriptInterface
++        fun bleStatus(): String = ble.statusJson()
++
++        @JavascriptInterface
++        fun bleHasPermission(): Boolean = BleController.hasPermissions(this@MainActivity)
++
++        /** 返回 true 表示已授权并开始连接；false 表示已弹出授权框，授权后会自动接着连。 */
++        @JavascriptInterface
++        fun bleConnect(address: String?): Boolean {
++            if (!BleController.hasPermissions(this@MainActivity)) {
++                val missing = BleController.requiredPermissions()
++                runOnUiThread { blePermissionLauncher.launch(missing) }
++                return false
++            }
++            val target = (address ?: "").trim().ifEmpty { BleController.DEFAULT_ADDRESS }
++            Thread { runCatching { ble.connect(target) } }.start()
++            return true
++        }
++
++        @JavascriptInterface
++        fun bleDisconnect() {
++            ble.disconnect()
++        }
++
++        @JavascriptInterface
++        fun bleSend(hex: String?): Boolean = ble.send((hex ?: "").trim())
++
++        @JavascriptInterface
++        fun blePlay(stepsJson: String?, loopCount: Int): Boolean =
++            ble.play(stepsJson ?: "[]", loopCount)
++
++        @JavascriptInterface
++        fun bleStopPlay() {
++            ble.stopPlay()
++        }
++
++        // ── 后台醒来（定时醒来的原生部分）──────────────────
++        // 网页算好「下一次几点醒」，这里交给系统闹钟；到点由 WakeService 把页面
++        // 在后台拉起来跑一轮，App 没开、锁屏、被切后台都算数。
++
++        @JavascriptInterface
++        fun wakeAt(atMs: Double) {
++            if (atMs <= 0) return
++            WakeAlarm.schedule(this@MainActivity, atMs.toLong())
++        }
++
++        @JavascriptInterface
++        fun wakeCancel() {
++            WakeAlarm.cancel(this@MainActivity)
++        }
++        // ── 文件（角色的硬盘）────────────────────────────────
++        // 根目录：/sdcard/Android/data/app.floatphone.shell/files/小手机
++        // 这个目录 App 一定能读写，不用额外授权；导出到「下载/小手机」走系统接口，
++        // 用户用文件管理器能直接看到。
++
++        @JavascriptInterface
++        fun fileInfo(): String = fileBridge.info()
++        @JavascriptInterface
++        fun fileSharedReady(): String = fileBridge.sharedReady()
++
++        /** 跳到「所有文件访问」授权页，让对方打开后就能读写整台手机的存储。 */
++        @JavascriptInterface
++        fun fileRequestShared() {
++            if (Build.VERSION.SDK_INT < 30) return
++            runCatching {
++                startActivity(
++                    Intent(
++                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                        Uri.parse("package:$packageName"),
++                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
++                )
++            }
++        }
++
++        @JavascriptInterface
++        fun fileList(path: String?): String = fileBridge.list(path ?: "")
++
++        @JavascriptInterface
++        fun fileRead(path: String?): String = fileBridge.read(path ?: "")
++
++        @JavascriptInterface
++        fun fileWrite(path: String?, content: String?): String =
++            fileBridge.write(path ?: "", content ?: "")
++
++        @JavascriptInterface
++        fun fileDelete(path: String?): String = fileBridge.delete(path ?: "")
++
++        @JavascriptInterface
++        fun fileExport(name: String?, content: String?): String =
++            fileBridge.exportToDownloads(name ?: "", content ?: "")
++
++        // ── 命令行（App 自身权限）─────────────────────────────
++        // 能跑 sh 脚本和系统自带工具（ls/cat/find 等）；
++        // am / pm / input 这类要 shell 用户的命令得等 Shizuku 桥。
++
++        @JavascriptInterface
++        fun shellExec(command: String?, timeoutMs: Int): String =
++            ShellRunner.exec(command ?: "", timeoutMs.toLong().coerceIn(1000, 120_000))
++
++        // ── 手机控制（无障碍：看屏幕 + 动手）──────────────────
++        // 必须在系统设置 → 无障碍 → 「小手机·手机控制」里手动打开。
++
++        @JavascriptInterface
++        fun deviceReady(): Boolean = DeviceControlService.isReady()
++
++        /** 跳到系统「无障碍」设置页，方便用户自己打开开关。 */
++        @JavascriptInterface
++        fun deviceOpenSettings() {
++            runCatching {
++                startActivity(
++                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
++                )
++            }
++        }
++
++        private fun dc(): DeviceControlService? = DeviceControlService.service()
++
++        private fun dcError(): String =
++            JsonUtil.error("手机控制没开：去 系统设置 → 无障碍 → 「小手机·手机控制」打开，再回来试")
++
++        @JavascriptInterface
++        fun deviceSnapshot(limit: Int): String = dc()?.snapshotJson(limit) ?: dcError()
++
++        @JavascriptInterface
++        fun deviceClickText(text: String?, occurrence: Int): String =
++            dc()?.clickTextJson(text ?: "", occurrence) ?: dcError()
++
++        @JavascriptInterface
++        fun deviceTap(x: Double, y: Double): String =
++            dc()?.tapJson(x.toFloat(), y.toFloat()) ?: dcError()
++
++        @JavascriptInterface
++        fun deviceLongPress(x: Double, y: Double, durationMs: Int): String =
++            dc()?.longPressJson(x.toFloat(), y.toFloat(), durationMs.toLong().coerceIn(100, 10_000)) ?: dcError()
++
++        @JavascriptInterface
++        fun deviceSwipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Int): String =
++            dc()?.swipeJson(
++                x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(),
++                durationMs.toLong().coerceIn(50, 10_000),
++            ) ?: dcError()
++
++        @JavascriptInterface
++        fun deviceSetText(text: String?): String = dc()?.setTextJson(text ?: "") ?: dcError()
++
++        @JavascriptInterface
++        fun deviceGlobalAction(action: String?): String = dc()?.globalActionJson(action ?: "") ?: dcError()
++
++        @JavascriptInterface
++        fun deviceOpenApp(target: String?): String = dc()?.openAppJson(target ?: "") ?: dcError()
++
++        @JavascriptInterface
++        fun deviceScreenshot(): String = dc()?.screenshotJson() ?: dcError()
++
++        @JavascriptInterface
++        fun deviceCurrentPackage(): String = dc()?.currentPackageJson() ?: dcError()
+     }
+ }
+diff --git a/android-shell/build.gradle b/android-shell/build.gradle
+index 6f48f61..984a572 100644
+--- a/android-shell/build.gradle
++++ b/android-shell/build.gradle
+@@ -1,4 +1,4 @@
+ plugins {
+-    id 'com.android.application' version '8.5.2' apply false
++    id 'com.android.application' version '8.2.1' apply false
+     id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+ }
+diff --git a/android-shell/settings.gradle b/android-shell/settings.gradle
+index 839e060..d41c356 100644
+--- a/android-shell/settings.gradle
++++ b/android-shell/settings.gradle
+@@ -1,5 +1,8 @@
+ pluginManagement {
+     repositories {
++        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
++        maven { url 'https://maven.aliyun.com/repository/google' }
++        maven { url 'https://maven.aliyun.com/repository/public' }
+         google()
+         mavenCentral()
+         gradlePluginPortal()
+@@ -8,9 +11,11 @@ pluginManagement {
+ dependencyResolutionManagement {
+     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+     repositories {
++        maven { url 'https://maven.aliyun.com/repository/google' }
++        maven { url 'https://maven.aliyun.com/repository/public' }
+         google()
+         mavenCentral()
+     }
+ }
+ rootProject.name = "float-shell"
+-include ":app"
++include ":app"
+\ No newline at end of file

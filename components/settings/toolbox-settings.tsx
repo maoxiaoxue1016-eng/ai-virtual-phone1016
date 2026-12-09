@@ -21,10 +21,12 @@ import {
 } from "@/lib/tool-storage";
 import { CUSTOM_APPS_UPDATED_EVENT, loadInstalledCustomApps, saveInstalledCustomAppsAsync } from "@/lib/custom-app-storage";
 import { loadCustomAppChatTools, type RegisteredCustomAppExtension } from "@/lib/custom-app-sdk-registry";
+import { loadCharacters } from "@/lib/character-storage";
 import type { CustomAppToolDefinition } from "@/lib/custom-app-types";
 import { downloadFile } from "@/lib/download-utils";
 import {
     CALENDAR_MANAGEMENT_CAPABILITY_ID,
+    AGENT_COMPUTER_CAPABILITY_ID,
     LOCAL_DATA_LIBRARY_CAPABILITY_ID,
     loadInternalCapabilities,
     saveInternalCapabilities,
@@ -33,6 +35,7 @@ import {
     TOOLBOX_MANAGEMENT_CAPABILITY_ID,
 } from "@/lib/internal-capability-storage";
 import { discoverMcpTools, startMcpOAuth } from "@/lib/tool-executor";
+import { getMaxToolRounds, loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import { SettingsContext } from "@/components/phone-settings-app";
 import { Toggle, Input, Textarea, Select } from "@/components/ui/form";
 import { ConfirmDialog, ContentDialog } from "@/components/ui/modal";
@@ -107,6 +110,8 @@ export function ToolboxSettings() {
     const [compositePackages, setCompositePackages] = useState<CompositeToolPackageConfig[]>([]);
     const [compositeTools, setCompositeTools] = useState<CompositeToolConfig[]>([]);
     const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+    const [mcpOwnerId, setMcpOwnerId] = useState<string>("");
+    const [allCharacters] = useState(() => loadCharacters());
     const [internalCapabilities, setInternalCapabilities] = useState<InternalCapabilityConfig[]>([]);
     const [customAppTools, setCustomAppTools] = useState<CustomAppToolEntry[]>([]);
     const [editRestPackageId, setEditRestPackageId] = useState<string | null>(null);
@@ -125,19 +130,31 @@ export function ToolboxSettings() {
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
     const [confirmDeleteType, setConfirmDeleteType] = useState<"rest" | "restPackage" | "composite" | "compositePackage" | "mcp">("rest");
     const [isDiscovering, setIsDiscovering] = useState(false);
-    const [discoverError, setDiscoverError] = useState<string | null>(null);
     const [isAuthorizing, setIsAuthorizing] = useState(false);
-    const [authResult, setAuthResult] = useState<string | null>(null);
+    // MCP 操作结果统一走一次性弹窗，不在编辑页里留常驻文案
+    const [mcpNotice, setMcpNotice] = useState<{ title: string; message: string; error?: boolean } | null>(null);
     const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
     const [showExportDialog, setShowExportDialog] = useState(false);
     const [exportSelection, setExportSelection] = useState<string[]>([]);
     const [toolboxImportMessage, setToolboxImportMessage] = useState<string | null>(null);
     const [toolboxImportError, setToolboxImportError] = useState<string | null>(null);
     const [expandedCompositePackageIds, setExpandedCompositePackageIds] = useState<Set<string>>(() => new Set());
+    const [expandedCustomAppGroupIds, setExpandedCustomAppGroupIds] = useState<Set<string>>(() => new Set());
+    const [maxToolRounds, setMaxToolRounds] = useState(() => getMaxToolRounds());
+
+    const handleMaxToolRoundsChange = (value: number) => {
+        const settings = loadChatAppSettings();
+        saveChatAppSettings({ ...settings, maxToolRounds: value });
+        setMaxToolRounds(value);
+    };
 
     function refreshCustomAppTools() {
         setCustomAppTools(loadCustomAppChatTools());
     }
+
+    useEffect(() => {
+        setMcpServers(loadMcpServers(mcpOwnerId || undefined));
+    }, [mcpOwnerId]);
 
     useEffect(() => {
         setRestTools(loadRestTools());
@@ -160,6 +177,15 @@ export function ToolboxSettings() {
     function persistCompositePackages(packages: CompositeToolPackageConfig[]) { setCompositePackages(packages); saveCompositeToolPackages(packages); }
     function persistComposite(tools: CompositeToolConfig[]) { setCompositeTools(tools); saveCompositeTools(tools); }
 
+    function toggleCustomAppGroupExpanded(appId: string) {
+        setExpandedCustomAppGroupIds(prev => {
+            const next = new Set(prev);
+            if (next.has(appId)) next.delete(appId);
+            else next.add(appId);
+            return next;
+        });
+    }
+
     function toggleCompositePackageExpanded(id: string) {
         setExpandedCompositePackageIds(prev => {
             const next = new Set(prev);
@@ -168,7 +194,7 @@ export function ToolboxSettings() {
             return next;
         });
     }
-    function persistMcp(servers: McpServerConfig[]) { setMcpServers(servers); saveMcpServers(servers); }
+    function persistMcp(servers: McpServerConfig[]) { setMcpServers(servers); saveMcpServers(servers, mcpOwnerId || undefined); }
     function persistInternal(items: InternalCapabilityConfig[]) { setInternalCapabilities(items); saveInternalCapabilities(items); }
 
     function updateRestPackage(id: string, updates: Partial<RestToolPackageConfig>) {
@@ -356,7 +382,6 @@ export function ToolboxSettings() {
     async function handleDiscover(server: McpServerConfig) {
         if (!server.url.trim()) return;
         setIsDiscovering(true);
-        setDiscoverError(null);
         try {
             const tools = await discoverMcpTools(server.url, server);
             // Update draft or persisted server
@@ -366,7 +391,7 @@ export function ToolboxSettings() {
                 updateMcpServer(server.id, { discoveredTools: tools });
             }
         } catch (e) {
-            setDiscoverError(e instanceof Error ? e.message : "发现失败");
+            setMcpNotice({ title: "发现工具失败", message: e instanceof Error ? e.message : "发现失败", error: true });
         } finally {
             setIsDiscovering(false);
         }
@@ -785,6 +810,21 @@ export function ToolboxSettings() {
                 className="hidden"
                 onChange={handleImportTools}
             />
+            {/* 通用：单条消息的工具循环轮数上限 */}
+            <div className="ui-group-card !flex-row !items-center">
+                <div className="flex-1 flex flex-col gap-1 min-w-0">
+                    <span className="menu-label">工具轮数上限</span>
+                    <span className="menu-desc !mt-0 !whitespace-normal">单条消息最多进行几轮工具调用（每轮一次模型请求，轮内条数不限）。连续干活的任务（如角色电脑跑命令、多步工作流）可调到 30 或 50；越高越费 token，但越接近星潮那种连续干活</span>
+                </div>
+                <div className="shrink-0 w-[112px]">
+                    <Select
+                        value={String(maxToolRounds)}
+                        onChange={e => handleMaxToolRoundsChange(Number(e.target.value))}
+                    >
+                        {[5, 8, 12, 20, 30, 50].map(n => <option key={n} value={n}>{n === 8 ? "8（默认）" : n}</option>)}
+                    </Select>
+                </div>
+            </div>
             {/* REST Tools */}
             <div className="flex justify-between items-center gap-3">
                 <p className="settings-menu-section-title">Tools</p>
@@ -1039,7 +1079,8 @@ export function ToolboxSettings() {
             </div>
 
             <div className="flex flex-col gap-2">
-                {internalCapabilities.map(item => {
+                {/* 角色电脑的开关收进 设置 → 角色电脑，与小坊的开关放在一处 */}
+                {internalCapabilities.filter(item => item.id !== AGENT_COMPUTER_CAPABILITY_ID).map(item => {
                     const summary = (
                         <div className="flex-1 flex flex-col gap-1 min-w-0">
                             <div className="flex items-center gap-[6px] min-w-0">
@@ -1110,10 +1151,18 @@ export function ToolboxSettings() {
                             );
                         }
                         const groupEnabled = group.some(isCustomAppToolEnabled);
+                        const isExpanded = expandedCustomAppGroupIds.has(first.appId);
                         return (
                             <div key={first.appId} className="flex flex-col gap-1.5">
                                 <div className="ui-group-card !flex-row !items-center">
-                                    <div className="flex-1 min-w-0 py-2 px-0 flex items-center gap-2 overflow-hidden">
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleCustomAppGroupExpanded(first.appId)}
+                                        aria-expanded={isExpanded}
+                                        className="flex-1 min-w-0 bg-none border-none cursor-pointer py-2 px-0 text-left flex items-center gap-2 overflow-hidden">
+                                        <span className="shrink-0 text-gray-500">
+                                            {isExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                                        </span>
                                         {first.appIconDataUrl && <img src={first.appIconDataUrl} alt="" className="w-8 h-8 rounded-[8px] object-cover shrink-0" />}
                                         <div className="flex-1 flex flex-col gap-1 min-w-0">
                                             <div className="flex items-center gap-[6px] min-w-0">
@@ -1123,11 +1172,12 @@ export function ToolboxSettings() {
                                             </div>
                                             <span className="menu-desc !mt-0 truncate">来自「{first.appName}」的自定义 APP 工具套件</span>
                                         </div>
-                                    </div>
+                                    </button>
                                     <div className="flex items-center gap-3 shrink-0">
                                         <Toggle checked={groupEnabled} onChange={v => void updateCustomAppToolGroupEnabled(group, v)} />
                                     </div>
                                 </div>
+                                {isExpanded && (
                                 <div className="ml-3 flex flex-col gap-1.5 border-l border-[var(--c-border)] pl-3">
                                     {group.map(tool => (
                                         <div key={customAppToolKey(tool)} className="ui-group-card !flex-row !items-center py-2">
@@ -1150,6 +1200,7 @@ export function ToolboxSettings() {
                                         </div>
                                     ))}
                                 </div>
+                                )}
                             </div>
                         );
                     })}
@@ -1157,6 +1208,34 @@ export function ToolboxSettings() {
             )}
 
             {/* MCP Servers */}
+            {/* MCP 归属：全局（用户）或某个角色独立服务器 */}
+            <div className="flex flex-wrap items-center gap-2">
+                <span className="menu-label" style={{ opacity: 0.65 }}>MCP 归属</span>
+                <button
+                    onClick={() => setMcpOwnerId("")}
+                    style={{ padding: "6px 12px", borderRadius: 10, border: `1px solid ${mcpOwnerId === "" ? "#4dabf7" : "rgba(127,127,127,0.25)"}`, background: mcpOwnerId === "" ? "rgba(77,171,247,0.15)" : "rgba(127,127,127,0.06)", cursor: "pointer", fontSize: 13, color: "inherit" }}
+                >
+                    我（用户）
+                </button>
+                {allCharacters.map(character => (
+                    <button
+                        key={character.id}
+                        onClick={() => setMcpOwnerId(character.id)}
+                        style={{ padding: "6px 12px", borderRadius: 10, border: `1px solid ${mcpOwnerId === character.id ? "#4dabf7" : "rgba(127,127,127,0.25)"}`, background: mcpOwnerId === character.id ? "rgba(77,171,247,0.15)" : "rgba(127,127,127,0.06)", cursor: "pointer", fontSize: 13, color: "inherit" }}
+                    >
+                        {character.name || character.id}
+                    </button>
+                ))}
+            </div>
+            {mcpOwnerId ? (
+                <div className="menu-desc !mt-0" style={{ lineHeight: 1.6, opacity: 0.75 }}>
+                    当前正在编辑「{allCharacters.find(c => c.id === mcpOwnerId)?.name || mcpOwnerId}」自己的 MCP 服务器，与其他角色和用户互不影响。
+                </div>
+            ) : (
+                <div className="menu-desc !mt-0" style={{ lineHeight: 1.6, opacity: 0.75 }}>
+                    当前为全局（用户）MCP 服务器。切换到某个角色后，可给该角色单独添加服务器。
+                </div>
+            )}
             <div className="flex justify-between items-center gap-3">
                 <p className="settings-menu-section-title">MCP Servers</p>
                 <button
@@ -1174,7 +1253,7 @@ export function ToolboxSettings() {
                 <div className="flex flex-col gap-2">
                     {mcpServers.map(s => (
                         <div key={s.id} className="ui-group-card !flex-row !items-center">
-                            <button onClick={() => { setEditMcpId(s.id); setDiscoverError(null); setAuthResult(null); }}
+                            <button onClick={() => setEditMcpId(s.id)}
                                 className="flex-1 min-w-0 bg-none border-none cursor-pointer py-2 px-0 text-left flex items-center gap-2 overflow-hidden">
                                 <div className="flex-1 flex flex-col gap-1 min-w-0">
                                     <span className="menu-label truncate min-w-0">{s.name}</span>
@@ -1253,7 +1332,6 @@ export function ToolboxSettings() {
                 const onConfirm = () => { if (isNewRest) confirmDraftRest(); else setEditRestId(null); };
                 const onCancel = () => { if (isNewRest) cancelDraftRest(); else setEditRestId(null); };
                 const title = editRest.builtIn ? editRest.name : (isNewRest ? "添加工具" : "编辑工具");
-                const directFetchInputId = `direct-fetch-${editRest.id}`;
 
                 if (editRest.builtIn) {
                     // Only tools that carry a key in fixedParams (weather/search) need an
@@ -1274,10 +1352,9 @@ export function ToolboxSettings() {
                                     </span>
                                 </div>
                                 )}
-                                <div className="flex items-center gap-2">
-                                    <input type="checkbox" id={directFetchInputId} checked={editRest.directFetch ?? true}
-                                        onChange={e => setR({ directFetch: e.target.checked })} />
-                                    <label htmlFor={directFetchInputId} className="menu-desc">直连模式（跳过服务端代理，无超时限制）</label>
+                                <div className="flex items-center justify-between gap-3">
+                                    <span className="menu-desc">直连模式（跳过服务端代理，无超时限制）</span>
+                                    <Toggle checked={editRest.directFetch ?? true} onChange={c => setR({ directFetch: c })} />
                                 </div>
                             </div>
                         </ContentDialog>
@@ -1315,10 +1392,9 @@ export function ToolboxSettings() {
                                     <option value="POST">POST</option>
                                 </Select>
                             </div>
-                            <div className="flex items-center gap-2">
-                                <input type="checkbox" id={directFetchInputId} checked={editRest.directFetch ?? true}
-                                    onChange={e => setR({ directFetch: e.target.checked })} />
-                                <label htmlFor={directFetchInputId} className="menu-desc">直连模式（跳过服务端代理，无超时限制）</label>
+                            <div className="flex items-center justify-between gap-3">
+                                <span className="menu-desc">直连模式（跳过服务端代理，无超时限制）</span>
+                                <Toggle checked={editRest.directFetch ?? true} onChange={c => setR({ directFetch: c })} />
                             </div>
                             <div className="flex flex-col gap-1">
                                 <label className="menu-desc ml-1">固定参数（API Key 等，不暴露给 AI）</label>
@@ -1509,6 +1585,14 @@ export function ToolboxSettings() {
                     if (isNewMcp) setDraftMcp(prev => prev ? { ...prev, ...updates } : prev);
                     else updateMcpServer(editMcp.id, updates);
                 };
+                const hasAuthHeader = (headers?: Record<string, string>) =>
+                    Object.keys(headers || {}).some(k => k.trim().toLowerCase() === "authorization");
+                // Token 会覆盖请求头里的 Authorization——在冲突刚形成时弹一次提醒，不在页面常驻
+                const noticeTokenOverridesHeader = () => setMcpNotice({
+                    title: "请求头 Authorization 将被忽略",
+                    message: "「访问 Token」和请求头 Authorization 同时配置时，以 Token 栏为准，请求头里的 Authorization 不会发送。建议只保留一处。",
+                    error: true,
+                });
                 const onConfirm = () => { if (isNewMcp) confirmDraftMcp(); else setEditMcpId(null); };
                 const onCancel = () => { if (isNewMcp) cancelDraftMcp(); else setEditMcpId(null); };
 
@@ -1522,6 +1606,10 @@ export function ToolboxSettings() {
                             <div className="flex flex-col gap-1">
                                 <label className="menu-desc ml-1">服务器 URL</label>
                                 <Input value={editMcp.url} placeholder="https://mcp-server.example.com" onChange={e => setM({ url: e.target.value })} />
+                            </div>
+                            <div className="flex items-center justify-between gap-3">
+                                <span className="menu-desc">直连模式（浏览器直接请求，本机/内网 MCP 必开；需服务器允许 CORS，仅支持 Streamable HTTP）</span>
+                                <Toggle className="flex-none" checked={editMcp.directFetch ?? false} onChange={c => setM({ directFetch: c })} />
                             </div>
                             <div className="flex flex-col gap-1">
                                 <label className="menu-desc ml-1">工具描述</label>
@@ -1538,8 +1626,11 @@ export function ToolboxSettings() {
                                     type="password"
                                     value={editMcp.accessToken || ""}
                                     placeholder="需要鉴权的 MCP 填这里，会作为 Bearer Token 发送"
-                                    onChange={e => setM({
-                                        accessToken: e.target.value.trim(),
+                                    onChange={e => {
+                                        const nextToken = e.target.value.trim().replace(/^bearer\s+/i, "");
+                                        if (nextToken && !editMcp.accessToken && hasAuthHeader(editMcp.headers)) noticeTokenOverridesHeader();
+                                        setM({
+                                        accessToken: nextToken,
                                         refreshToken: undefined,
                                         tokenExpiresAt: undefined,
                                         oauthClientId: undefined,
@@ -1549,7 +1640,8 @@ export function ToolboxSettings() {
                                         oauthRegistrationEndpoint: undefined,
                                         oauthAuthorizationServer: undefined,
                                         oauthProtectedResourceMetadataUrl: undefined,
-                                    })}
+                                        });
+                                    }}
                                 />
                                 <span className="menu-desc ml-1">适用于需要 `Authorization: Bearer TOKEN` 的 MCP 服务器。</span>
                             </div>
@@ -1557,7 +1649,10 @@ export function ToolboxSettings() {
                                 <label className="menu-desc ml-1">请求头（可选）</label>
                                 <FixedParamsEditor
                                     params={editMcp.headers || {}}
-                                    onChange={headers => setM({ headers })}
+                                    onChange={headers => {
+                                        if (editMcp.accessToken && !hasAuthHeader(editMcp.headers) && hasAuthHeader(headers)) noticeTokenOverridesHeader();
+                                        setM({ headers });
+                                    }}
                                     keyPlaceholder="Header 名"
                                     valuePlaceholder="Header 值"
                                 />
@@ -1570,7 +1665,7 @@ export function ToolboxSettings() {
                                             <Search size={14} /> {isDiscovering ? "发现中..." : "发现工具"}
                                         </button>
                                         <button className="ui-btn ui-btn-outline" onClick={async () => {
-                                            setIsAuthorizing(true); setAuthResult(null);
+                                            setIsAuthorizing(true);
                                             const targetMcp = { ...editMcp };
                                             if (draftMcp?.id === editMcp.id) {
                                                 persistMcp([targetMcp, ...mcpServers]);
@@ -1579,17 +1674,17 @@ export function ToolboxSettings() {
                                             }
                                             const r = await startMcpOAuth(targetMcp);
                                             setIsAuthorizing(false);
-                                            setAuthResult(r.success ? "授权成功 ✓" : (r.error || "授权失败"));
                                             if (r.success) {
                                                 setMcpServers(loadMcpServers());
+                                                setMcpNotice({ title: "OAuth 授权成功", message: "已获取访问令牌，可以直接使用该 MCP 服务器。" });
+                                            } else {
+                                                setMcpNotice({ title: "OAuth 授权失败", message: r.error || "授权失败", error: true });
                                             }
                                         }} disabled={isAuthorizing || !editMcp.url.trim()}>
                                             {isAuthorizing ? "授权中..." : "OAuth 授权"}
                                         </button>
                                     </div>
                                     {editMcp.accessToken && <span className="menu-desc text-[var(--c-icon-green)]">✓ 已配置 Token</span>}
-                                    {authResult && <span className={`menu-desc ${authResult.includes("✓") ? "text-[var(--c-icon-green)]" : "text-[var(--c-danger)]"}`}>{authResult}</span>}
-                                    {discoverError && <span className="menu-desc text-[var(--c-danger)]">{discoverError}</span>}
                                     {editMcp.discoveredTools && editMcp.discoveredTools.length > 0 && (
                                         <div className="flex flex-col gap-1">
                                             <label className="menu-desc ml-1">已发现 {editMcp.discoveredTools.length} 个工具</label>
@@ -1736,6 +1831,19 @@ export function ToolboxSettings() {
                 />
             )}
 
+            {mcpNotice && (
+                <ConfirmDialog
+                    title={mcpNotice.title}
+                    message={mcpNotice.message}
+                    icon={mcpNotice.error ? AlertCircle : Wrench}
+                    variant={mcpNotice.error ? "danger" : "action"}
+                    confirmLabel="我知道了"
+                    cancelLabel=""
+                    onConfirm={() => setMcpNotice(null)}
+                    onCancel={() => setMcpNotice(null)}
+                />
+            )}
+
             {/* Delete confirm */}
             {confirmDeleteId && (
                 <ConfirmDialog title="确认删除？" message="删除后无法恢复。是否继续？" icon={AlertCircle}
@@ -1866,8 +1974,9 @@ function FixedParamsEditor({
         <div className="flex flex-col gap-2">
             {entries.map(([key, value], i) => (
                 <div key={i} className="flex gap-2 items-center">
-                    <Input className="flex-1" value={key} placeholder={keyPlaceholder} onChange={e => update(key, e.target.value, value)} />
-                    <Input className="flex-[2]" value={value} placeholder={valuePlaceholder}
+                    {/* min-w-0：input 固有最小宽度 ~170px，不放开的话两个输入框会把窄弹窗撑出横向滚动 */}
+                    <Input className="flex-1 min-w-0" value={key} placeholder={keyPlaceholder} onChange={e => update(key, e.target.value, value)} />
+                    <Input className="flex-[2] min-w-0" value={value} placeholder={valuePlaceholder}
                         type={key.toLowerCase().includes("key") || key.toLowerCase().includes("token") || key.toLowerCase().includes("secret") ? "password" : "text"}
                         onChange={e => update(key, key, e.target.value)} />
                     <button onClick={() => remove(key)} className="ui-link-btn" data-variant="muted"><Trash2 size={13} /></button>

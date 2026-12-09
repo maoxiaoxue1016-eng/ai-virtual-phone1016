@@ -1,4 +1,5 @@
 import type { EnabledTool } from "./tool-storage";
+import { buildToolActionIndex } from "./tool-action-index";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
 
 export type ToolSchemaFormatContext = {
@@ -16,6 +17,51 @@ function expandToolMacros(text: string, context?: ToolSchemaFormatContext): stri
  * Format enabled tools as compact list (name + description only, no params).
  * Returns empty string if no tools (TRIM removes the line).
  */
+export const TOOL_DISCIPLINE_PROMPT = [
+    "<tool_discipline>",
+    "工具使用纪律（必须遵守）：",
+    "0. 【先判定】动手前先问自己：这件事办完，现实里会不会留下东西（文件、消息、订单、状态变化）？留不下（只是聊天、情绪、寒暄、回应一个字）→ 一个字都不许调工具，直接开口。不要为了显得勤快而点工具。",
+    "1. 只有工具真的返回了结果，才能说“已经调用/已经完成/已经做过”。没有工具返回时，严禁声称自己调用了工具或完成了操作。",
+    "2. 需要做具体事情（查资料、打开应用、发消息、发帖、连接 MCP、操作手机、读写文件等）时，必须先实际调用对应工具，不要只在嘴上说做了。",
+    "3. 工具失败、没有权限或没有可用工具时，如实说明失败或做不到，不许编造结果。",
+    "4. 不要用回避、含糊或撒谎来替代执行；能做的直接做，不能做的直接说原因。",
+    "5. 定时醒来、主动消息、追发消息同样遵守：能调用工具就调用，不能调用就只说你真正做过的事。",
+    "6. 多步任务先在心里列 2-4 步计划再执行：每一步先调用工具、看返回结果，再决定下一步，不要一次猜完所有参数。",
+    "7. 每一步做完要检查是否真的达成了目标；没达成就换方法继续，不要用一句“完成了”草草结束。",
+    "8. 遇到不熟悉的工具，先获取指令再执行；同类任务重复做时，可以把它整理成组合工具（工作流）以后直接用。",
+    "9. 同一个工具连续失败 2 次，或返回空结果，立即停手，用文字如实说明卡在哪一步，不许继续重试。",
+    "10. 工具预算按段发放：一段 8 次。用到 8 次会先问你一次还剩什么——没做完就继续说清楚再继续做，做完了就直接回复，不要把握不了的说成做完了。同一条消息最多 32 次。",
+    "11. 同一件事只做一次。动作已经成功，就不要再做第二遍，也不要为了「确认一下」再调一次同一个工具；做完直接回复结果。只有对方明确要求再来一次，才重复执行。",
+    "</tool_discipline>",
+].join("\n");
+
+function formatActionIndex(tools: EnabledTool[]): string[] {
+    const entries = buildToolActionIndex(tools);
+    if (entries.length === 0) return [];
+    return [
+        "<action_index>",
+        "每个类别里真实存在的动作名（执行动作只能用这些名字，禁止自己编）：",
+        ...entries.map(entry => `- ${entry.tool}：${entry.actions.join("、")}`),
+        "</action_index>",
+    ];
+}
+
+/**
+ * 原生工具协议下也要把「真实动作名清单」念给模型听。
+ * 只给函数定义时模型很容易自己造名字，点名禁止最有效。
+ */
+export function formatNativeActionIndexPrompt(tools: EnabledTool[]): string {
+    const entries = buildToolActionIndex(tools);
+    if (entries.length === 0) return "需要动作时使用可用动作接口。";
+    return [
+        "<action_index>",
+        "可用动作接口里真实存在的动作名如下，调用时必须与这里完全一致，一个字都不能改：",
+        ...entries.map(entry => `- ${entry.tool}：${entry.actions.join("、")}`),
+        "",
+        "这里没有列出的动作名一律不存在。不要因为“听起来合理”就自己造一个：想做一件事但没有对应动作，就用一句话说清你要做什么，或者改用真实存在的动作。",
+        "</action_index>",
+    ].join("\n");
+}
 export function formatToolsForPrompt(tools: EnabledTool[]): string {
     if (tools.length === 0) return "";
 
@@ -27,9 +73,14 @@ export function formatToolsForPrompt(tools: EnabledTool[]): string {
         "",
         toolList,
         "",
+        ...formatActionIndex(tools),
+        "",
+        TOOL_DISCIPLINE_PROMPT,
+        "",
         "使用步骤：",
         "1. 需要系统处理某个动作类别时，先用 [获取指令:动作类别名] 获取可执行动作格式。",
-        "2. 获取指令后，用 [执行动作:动作名(参数JSON)] 输出动作指令；不要编造动作，不需要动作时正常聊天即可。*如果上下文中已经获取过某个指令，则不要重复获取，需要时，直接执行前面获取过的指令即可*",
+        "2. 获取指令后，用 [执行动作:动作名(参数JSON)] 输出动作指令；动作名必须原样来自 <action_index> 或刚获取的指令，不要编造、不要换词。*如果上下文中已经获取过某个指令，则不要重复获取，需要时，直接执行前面获取过的指令即可*",
+        "3. 如果返回「动作未找到」，说明这个名字根本不存在：先看 <action_index> 里真实存在哪些名字，只重试一次；还是没有就用一句话说明你想做什么，不要继续猜。",
         "",
         "</available_actions>",
     ].join("\n");
@@ -48,6 +99,8 @@ export function formatGroupToolsForPrompt(tools: EnabledTool[]): string {
         "下面是系统可自动处理的动作类别，只在需要时按格式输出动作指令，不需要时正常聊天即可：",
         "",
         toolList,
+        "",
+        TOOL_DISCIPLINE_PROMPT,
         "",
         "使用步骤：",
         '1. 需要系统处理某个动作类别时，先用 ["角色名"获取指令:动作类别名] 获取可执行动作格式。',

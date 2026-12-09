@@ -2,22 +2,27 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { ChatSession, ChatMessage, loadChatMessages, pushChatMessage, getLatestCharacterStateValues } from "@/lib/chat-storage";
+import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
 import { parseAIResponse } from "@/lib/rich-message-parser";
 import { generateChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { resolveUserIdentity } from "@/lib/settings-storage";
 import { cancelFollowUp } from "@/lib/follow-up-service";
-import { createSTTSession, type STTSession } from "@/lib/stt-service";
-import { resolveVoiceConfig, synthesizeSpeech, playAudioBlob } from "@/lib/tts-service";
+import { createCallSTTSession, hasSpeechRecognition, type STTSession } from "@/lib/stt-service";
+import { resolveVoiceConfig, synthesizeSpeech, playAudioBlob, playAudioBlobViaMediaElement, setCallAudioSessionActive } from "@/lib/tts-service";
+import { isCallRecordingSupported, resolveCloudSttConfig } from "@/lib/stt-cloud";
+import { useHoldToTalk } from "./use-hold-to-talk";
 import { suspendKeepAliveForCall, resumeKeepAliveAfterCall } from "@/lib/use-weixin-bridge";
 import { BilingualTextBlock } from "./message-bubble";
 import { splitBilingualText } from "@/lib/bilingual-text";
 import type { Character } from "@/lib/character-types";
 import { useCallKeyboardOffsetStyle } from "./use-call-keyboard-offset";
 import { CallSttWarningDialog, hideCallSttWarningPermanently, isCallSttWarningHidden } from "./call-stt-warning-dialog";
-import { isAndroidBrowser } from "./voice-input-platform";
+import { isAndroidBrowser, isIOSDevice } from "./voice-input-platform";
 import { CallVolumeControl } from "./call-volume-control";
+import { startIncomingCallVibration } from "@/lib/call-vibration";
+import { DoubaoVoiceSession, hasDoubaoRealtimeVoice, loadDoubaoVoiceConfig } from "@/lib/doubao-voice-native";
 
 // ── Types ───────────────────────────────────────────
 
@@ -41,6 +46,12 @@ type VoiceCallScreenProps = {
     onEnd: () => void;
     onConnect?: () => void;
     initiator?: "user" | "character";
+    /** 通话是否处于缩小的悬浮窗状态：暂停麦克风监听/计时/语音播放，仅显示背景+名字 */
+    minimized?: boolean;
+    /** 点击左上角返回键：请求缩小为悬浮窗（通话逻辑冻结，不挂断） */
+    onMinimize?: () => void;
+    /** 点击悬浮窗：请求恢复为全屏通话界面 */
+    onRestore?: () => void;
 };
 
 function stripBilingualForSpeech(text: string): string {
@@ -52,9 +63,20 @@ function stripBilingualForSpeech(text: string): string {
 
 // ── Component ───────────────────────────────────────
 
-export function VoiceCallScreen({ session, character, onEnd, onConnect, initiator = "user" }: VoiceCallScreenProps) {
-    const androidTextInputOnlyRef = useRef(isAndroidBrowser());
+export function VoiceCallScreen({ session, character, onEnd, onConnect, initiator = "user", minimized = false, onMinimize, onRestore }: VoiceCallScreenProps) {
+    // iOS 保留 Web Speech 免提 + Web Audio 播放（麦克风会话共存的老方案）；
+    // 其余设备改「按住说话 + 云端转写」，播放走媒体元素（音量键可控、无静音拨键坑）。
+    // 没配 OpenAI 兼容识别时回落旧行为（安卓=文字输入）。
+    const iosDeviceRef = useRef(isIOSDevice());
+    const iosDevice = iosDeviceRef.current;
+    const browserSpeechSupportedRef = useRef(hasSpeechRecognition());
+    const holdToTalkRef = useRef(
+        !iosDeviceRef.current && isCallRecordingSupported() && resolveCloudSttConfig(session.contactId) !== null,
+    );
+    const holdToTalk = holdToTalkRef.current;
+    const androidTextInputOnlyRef = useRef(isAndroidBrowser() && !holdToTalkRef.current && !browserSpeechSupportedRef.current);
     const androidTextInputOnly = androidTextInputOnlyRef.current;
+    const playCallAudio = iosDevice ? playAudioBlob : playAudioBlobViaMediaElement;
     const keyboardOffsetStyle = useCallKeyboardOffsetStyle();
     const [callState, setCallState] = useState<CallState>("CONNECTING");
     const hasConnectedRef = useRef(false);
@@ -66,11 +88,18 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
     const [typedText, setTypedText] = useState("");
     const [bgImageResolved, setBgImageResolved] = useState<string | null>(null);
     const [showSttWarning, setShowSttWarning] = useState(false);
+    const [realtimeActive, setRealtimeActive] = useState(false);
+    const realtimeActiveRef = useRef(false);
+    const realtimeRef = useRef<DoubaoVoiceSession | null>(null);
+    const doubaoStartedRef = useRef(false);
+    useEffect(() => { realtimeActiveRef.current = realtimeActive; }, [realtimeActive]);
 
     const sttRef = useRef<STTSession | null>(null);
     const audioAbortRef = useRef<(() => void) | null>(null);
     const timerRef = useRef<NodeJS.Timeout | null>(null);
     const callStartRef = useRef<number>(0);
+    const pausedAtRef = useRef<number | null>(null);
+    const minimizedRef = useRef(false);
     const stateRef = useRef<string>("CONNECTING");
     const interimTextRef = useRef<string>("");  // ref 版本，闭包安全
     const sttWarningShownRef = useRef(false);
@@ -81,11 +110,44 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
 
     // Keep refs in sync
     useEffect(() => { stateRef.current = callState; }, [callState]);
+    useEffect(() => { minimizedRef.current = minimized; }, [minimized]);
+
+    // 缩小为悬浮窗：冻结通话——停止监听、打断在播放的语音
+    useEffect(() => {
+        if (!minimized) return;
+        if (sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
+        setInterimText("");
+        if (audioAbortRef.current) { audioAbortRef.current(); audioAbortRef.current = null; }
+        if (window.speechSynthesis) window.speechSynthesis.cancel();
+    }, [minimized]);
+
+    // 来电等待接听：循环振动（开关在聊天主页，iOS 网页不支持自动无效果）
+    useEffect(() => {
+        if (initiator !== "character" || callState !== "CONNECTING") return;
+        const stop = startIncomingCallVibration();
+        return stop;
+    }, [initiator, callState]);
 
     // Pause WeChat keep-alive while the call holds the mic/audio; restore on exit.
     useEffect(() => {
         suspendKeepAliveForCall();
         return () => { resumeKeepAliveAfterCall(); };
+    }, []);
+
+    // 通话音频会话 + 卸载兜底：不经挂断键退出（返回聊天页/切会话/组件被销毁）时，
+    // 把识别、在途播放与音频会话全部释放。此前识别的自动重启循环在卸载后条件
+    // 恒成立（stateRef 停在 IDLE），会在后台无限自我重启，麦克风永不归还，
+    // 整页音频被钉在通话模式（语音条/试听音量巨大且音量键失灵）。
+    useEffect(() => {
+        setCallAudioSessionActive(true);
+        return () => {
+            stateRef.current = "ENDED";
+            if (sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
+            if (audioAbortRef.current) { audioAbortRef.current(); audioAbortRef.current = null; }
+            realtimeRef.current?.stop();
+            realtimeRef.current = null;
+            setCallAudioSessionActive(false);
+        };
     }, []);
     useEffect(() => { interimTextRef.current = interimText; }, [interimText]);
 
@@ -139,6 +201,18 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
             callStartRef.current = Date.now();
         }
 
+        // 缩小为悬浮窗：冻结计时显示，不再推进
+        if (minimized) {
+            if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+            if (pausedAtRef.current === null) pausedAtRef.current = Date.now();
+            return;
+        }
+        // 从悬浮窗恢复：把冻结期间流逝的时间补回起点，避免时长跳变
+        if (pausedAtRef.current !== null) {
+            callStartRef.current += Date.now() - pausedAtRef.current;
+            pausedAtRef.current = null;
+        }
+
         timerRef.current = setInterval(() => {
             setCallDuration(Math.floor((Date.now() - callStartRef.current) / 1000));
         }, 1000);
@@ -146,7 +220,7 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
         return () => {
             if (timerRef.current) clearInterval(timerRef.current);
         };
-    }, [callState]);
+    }, [callState, minimized]);
 
     // ── Connecting animation (3s fake dial) ─────────
 
@@ -227,6 +301,11 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
 
         const { parts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(aiResponseText, previousState);
 
+        // 自定义状态栏渲染戳：不盖的话 custom 模式下 [状态栏] 原文按 markdown 渲染，看着像掉格式
+        const statusRegionMode = statusPanel && isCustomStatusRegionActive(getStatusRegionConfig(session.id))
+            ? ("custom" as const)
+            : undefined;
+
         // Filter out non-chat action types (voice_call, video_call, poke, etc.)
         const chatParts = parts.filter(p =>
             !p.mediaType || !["voice_call", "video_call", "poke", "accept_red_packet", "decline_red_packet", "accept_transfer", "decline_transfer", "accept_payment_request", "decline_payment_request"].includes(p.mediaType)
@@ -239,6 +318,7 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
                 role: "assistant",
                 content: "",
                 statusPanel,
+                statusRegionMode,
                 innerMonologue,
                 stateValues: stateValues.length > 0 ? stateValues : undefined,
                 freshStateValues,
@@ -253,6 +333,7 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
                     mediaType: part.mediaType,
                     mediaData: part.mediaData,
                     statusPanel: idx === 0 && statusPanel ? statusPanel : undefined,
+                    statusRegionMode: idx === 0 && statusPanel ? statusRegionMode : undefined,
                     innerMonologue: idx === 0 && innerMonologue ? innerMonologue : undefined,
                     stateValues: idx === 0 && stateValues.length > 0 ? stateValues : undefined,
                     freshStateValues: idx === 0 ? freshStateValues : undefined,
@@ -312,17 +393,30 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
             const subtitleId = `ai-${Date.now()}`;
             setSubtitles(prev => [...prev, { id: subtitleId, role: "assistant", text: displayText }]);
 
+            // 缩小为悬浮窗期间收到的回复：只静默记录文字，不播放语音
+            if (minimizedRef.current) {
+                setCallState("IDLE");
+                return;
+            }
+
             // 6. TTS
             setCallState("AI_SPEAKING");
 
             const voiceConfig = resolveVoiceConfig(session.contactId);
-            if (voiceConfig) {
+            const realtimeVoice = realtimeRef.current;
+            if (realtimeVoice && realtimeActiveRef.current) {
+                try {
+                    await realtimeVoice.speak(speechText);
+                } catch (e) {
+                    console.warn("[VoiceCall] Doubao realtime TTS failed:", e);
+                }
+            } else if (voiceConfig) {
                 try {
                     const audioBlob = await synthesizeSpeech(speechText, voiceConfig);
                     if (stateRef.current === "ENDED") return;
 
                     if (audioBlob) {
-                        const { promise, abort } = playAudioBlob(audioBlob);
+                        const { promise, abort } = playCallAudio(audioBlob);
                         audioAbortRef.current = abort;
                         await promise;
                         audioAbortRef.current = null;
@@ -346,11 +440,13 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
                 setCallState("IDLE");
             }
         }
-    }, [session, processAIResponse]);
+    }, [session, processAIResponse, playCallAudio]);
 
     // ── Auto-listen: 进入 IDLE 自动开始监听 ────────
 
     const startListening = useCallback(() => {
+        if (realtimeActiveRef.current) return; // 豆包实时语音自己在听，别抢麦克风
+        if (holdToTalk) return; // 按住说话模式不用 Web Speech 自动监听
         if (androidTextInputOnly) {
             setInputMode("text");
             return;
@@ -362,7 +458,7 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
         setInterimText("");
         interimTextRef.current = "";
 
-        const stt = createSTTSession({
+        const stt = createCallSTTSession({
             onInterim: (text) => {
                 setInterimText(text);
                 interimTextRef.current = text;
@@ -426,19 +522,20 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
             sttRef.current = null;
             showSttCompatibilityWarning();
         }
-    }, [androidTextInputOnly, runConversationTurn, session.contactId, showSttCompatibilityWarning]);
+    }, [androidTextInputOnly, holdToTalk, runConversationTurn, session.contactId, showSttCompatibilityWarning]);
 
-    // IDLE 时自动开启监听
+    // IDLE 时自动开启监听（按住说话模式无自动监听，识别只在按住期间发生）
     useEffect(() => {
+        if (holdToTalk) return;
         if (inputMode === "text" && sttRef.current) {
             sttRef.current.abort();
             sttRef.current = null;
             setInterimText("");
         }
-        if (!androidTextInputOnly && inputMode === "voice" && callState === "IDLE" && !isMuted) {
+        if (!realtimeActive && !androidTextInputOnly && inputMode === "voice" && callState === "IDLE" && !isMuted && !minimized) {
             // 短暂延迟让 UI 过渡完成
             const timer = setTimeout(() => {
-                if (stateRef.current === "IDLE") {
+                if (stateRef.current === "IDLE" && !minimizedRef.current) {
                     startListening();
                 }
             }, 500);
@@ -449,7 +546,64 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
             sttRef.current.abort();
             sttRef.current = null;
         }
-    }, [androidTextInputOnly, callState, isMuted, inputMode, startListening]);
+    }, [androidTextInputOnly, holdToTalk, callState, isMuted, inputMode, minimized, realtimeActive, startListening]);
+
+    // ── 豆包实时语音：接上后原生层直接占用麦克风/扬声器 ──
+    useEffect(() => {
+        if (callState === "ENDED") {
+            realtimeRef.current?.stop();
+            realtimeRef.current = null;
+            return;
+        }
+        if (doubaoStartedRef.current) return;
+        if (callState === "CONNECTING") return;
+        const config = loadDoubaoVoiceConfig();
+        if (!config.enabled || !hasDoubaoRealtimeVoice()) return;
+        doubaoStartedRef.current = true;
+        const voiceSession = new DoubaoVoiceSession();
+        realtimeRef.current = voiceSession;
+        void voiceSession.start((event) => {
+            switch (event.type) {
+                case "speech-start":
+                    setInterimText("");
+                    if (stateRef.current !== "ENDED") setCallState("USER_SPEAKING");
+                    break;
+                case "speech-partial":
+                    setInterimText(event.text || "");
+                    break;
+                case "speech-final": {
+                    const text = (event.text || "").trim();
+                    setInterimText("");
+                    if (text) void runConversationTurn(text);
+                    else if (stateRef.current === "USER_SPEAKING") setCallState("IDLE");
+                    break;
+                }
+                case "speak-start":
+                    if (stateRef.current !== "ENDED") setCallState("AI_SPEAKING");
+                    break;
+                case "speak-end":
+                    if (stateRef.current === "AI_SPEAKING") setCallState("IDLE");
+                    break;
+                case "error":
+                    console.warn("[DoubaoVoice]", event.code, event.message);
+                    break;
+            }
+        }).then((ok) => {
+            if (ok) {
+                setRealtimeActive(true);
+            } else if (realtimeRef.current === voiceSession) {
+                realtimeRef.current = null;
+                voiceSession.stop();
+            }
+        });
+        // 会话生命周期由挂断/卸载统一收尾，这里不在每次状态变化时停止
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [callState]);
+
+    // 静音/缩小/切文字输入时关原生麦克风，恢复时再打开
+    useEffect(() => {
+        realtimeRef.current?.setMic(!isMuted && !minimized && inputMode === "voice");
+    }, [isMuted, minimized, inputMode, realtimeActive]);
 
     const handleInputModeToggle = useCallback(() => {
         if (androidTextInputOnly) {
@@ -486,10 +640,44 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
         runConversationTurn(text);
     }, [typedText, callState, runConversationTurn]);
 
+    // 输入框左侧的"重回"键：不发送新内容，直接让对方基于当前上下文重新回复一次
+    const handleRegenerate = useCallback(() => {
+        if (callState !== "IDLE") return;
+        if (sttRef.current) {
+            sttRef.current.abort();
+            sttRef.current = null;
+        }
+        runConversationTurn();
+    }, [callState, runConversationTurn]);
+
+    // 按住说话（非 iOS）：按下录音，松开转写后走对话轮
+    const holdInput = useHoldToTalk({
+        characterId: session.contactId,
+        canStart: () => stateRef.current === "IDLE" && !realtimeActiveRef.current,
+        onRecordingStart: () => {
+            setInterimText("");
+            if (stateRef.current === "IDLE") setCallState("USER_SPEAKING");
+        },
+        onTranscribeStart: () => {
+            if (stateRef.current === "USER_SPEAKING") setCallState("PROCESSING");
+        },
+        onTranscript: (text) => { void runConversationTurn(text); },
+        onError: () => {
+            if (stateRef.current === "USER_SPEAKING" || stateRef.current === "PROCESSING") {
+                setCallState("IDLE");
+            }
+        },
+    });
+
     // ── Hangup ──────────────────────────────────────
 
     const handleHangup = useCallback(() => {
         setCallState("ENDED");
+
+        // 释放豆包实时语音（原生麦克风/扬声器/WebSocket）
+        realtimeRef.current?.stop();
+        realtimeRef.current = null;
+        setRealtimeActive(false);
 
         // Stop any ongoing STT
         if (sttRef.current) {
@@ -522,6 +710,22 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
 
     // ── Render ──────────────────────────────────────
 
+    if (minimized) {
+        return (
+            <button
+                type="button"
+                className="call-mini-window"
+                style={{ backgroundImage: `url(${bgImageResolved || character.avatar || ""})` }}
+                onClick={onRestore}
+                aria-label={`返回与${character.name}的语音通话`}
+                title="点击返回通话"
+            >
+                <span className="call-mini-window-overlay" />
+                <span className="call-mini-window-name">{character.name}</span>
+            </button>
+        );
+    }
+
     return (
         <div
             className="absolute inset-0 z-[100] flex flex-col text-white overflow-hidden call-bg-default call-keyboard-shift"
@@ -534,6 +738,20 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
             />
 
             <CallVolumeControl />
+
+            {onMinimize && callState !== "ENDED" && (
+                <button
+                    type="button"
+                    className="call-back-btn"
+                    onClick={onMinimize}
+                    aria-label="缩小通话"
+                    title="缩小通话"
+                >
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M15 18l-6-6 6-6" />
+                    </svg>
+                </button>
+            )}
 
             {/* Content wrapper — force white text so themes don't override call UI */}
             <div className="voicecall-controls gcall-body">
@@ -621,12 +839,26 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
 
                 {inputMode === "text" && callState !== "CONNECTING" && callState !== "ENDED" && (
                     <form
-                        className="call-text-input-panel voicecall-text-input-panel"
+                        className="call-text-input-panel voicecall-text-input-panel call-text-input-row"
                         onSubmit={(e) => {
                             e.preventDefault();
                             handleTextSubmit();
                         }}
                     >
+                        <button
+                            type="button"
+                            onClick={handleRegenerate}
+                            className="call-regenerate-btn"
+                            disabled={callState !== "IDLE"}
+                            aria-label="让对方重新回复"
+                            title="让对方重新回复"
+                        >
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M23 4v6h-6" />
+                                <path d="M1 20v-6h6" />
+                                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+                            </svg>
+                        </button>
                         <div className="call-text-input-shell">
                             <input
                                 value={typedText}
@@ -650,12 +882,77 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
                     </form>
                 )}
 
+                {/* 按住说话提示/错误行 */}
+                {holdToTalk && inputMode === "voice" && callState !== "CONNECTING" && callState !== "ENDED" && (
+                    <div className="text-center ts-12 opacity-80 px-5">
+                        {holdInput.recState === "recording" ? "松开发送"
+                            : holdInput.recState === "transcribing" ? "识别中…"
+                            : holdInput.error || "按住下方麦克风说话"}
+                    </div>
+                )}
+
                 {/* Bottom controls */}
                 <div
                     className="flex justify-center items-center gap-[40px] p-5"
                     style={{ paddingBottom: "max(30px, env(safe-area-inset-bottom))" }}
                 >
-                    {callState !== "ENDED" && callState !== "CONNECTING" ? androidTextInputOnly ? (
+                    {callState !== "ENDED" && callState !== "CONNECTING" ? holdToTalk ? (
+                        <>
+                            {/* 输入方式切换（按住说话模式不需要持续开麦，静音位改放 Aa 切换） */}
+                            <button
+                                onClick={handleInputModeToggle}
+                                className="ui-call-btn ui-call-btn-muted"
+                                aria-label={inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
+                            >
+                                {inputMode === "voice" ? (
+                                    <span className="ui-call-input-text-icon">Aa</span>
+                                ) : (
+                                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="22" />
+                                    </svg>
+                                )}
+                            </button>
+
+                            {/* 按住说话主按钮（文字模式下点按切回语音） */}
+                            <button
+                                className="ui-call-mic ui-call-mic-lg"
+                                style={{ touchAction: "none" }}
+                                data-state={
+                                    inputMode === "text" ? "text"
+                                        : holdInput.recState === "recording" ? "speaking"
+                                        : callState === "IDLE" ? "idle"
+                                        : "busy"
+                                }
+                                aria-label={inputMode === "text" ? "切换到语音输入" : "按住说话"}
+                                title={inputMode === "text" ? "切换到语音输入" : "按住说话"}
+                                {...(inputMode === "voice" ? holdInput.pressHandlers : { onClick: handleInputModeToggle })}
+                            >
+                                {inputMode === "text" ? (
+                                    <span className="ui-call-input-text-icon">Aa</span>
+                                ) : (
+                                    <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="22" />
+                                    </svg>
+                                )}
+                            </button>
+
+                            {/* Hangup */}
+                            <button
+                                onClick={handleHangup}
+                                className="ui-call-btn ui-call-btn-danger"
+                                aria-label="挂断"
+                            >
+                                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91" />
+                                    <line x1="23" y1="1" x2="1" y2="23" />
+                                </svg>
+                            </button>
+                        </>
+                    ) : androidTextInputOnly ? (
                         <button
                             onClick={handleHangup}
                             className="ui-call-btn ui-call-btn-danger"
@@ -703,7 +1000,7 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
                                         : "busy"
                                 }
                                 aria-label={androidTextInputOnly ? "文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
-                                title={androidTextInputOnly ? "安卓浏览器使用文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
+                                title={androidTextInputOnly ? "未配置语音识别，使用文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
                             >
                                 {inputMode === "text" ? (
                                     <span className="ui-call-input-text-icon">Aa</span>

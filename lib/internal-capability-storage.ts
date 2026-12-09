@@ -1,5 +1,14 @@
+import { findInAppBrowserSubTool, getInAppBrowserSubTools, getInAppBrowserToolDefinition, INAPP_BROWSER_CAPABILITY, INAPP_BROWSER_CAPABILITY_ID } from "@/lib/ext/browser-capability";
+import { findMcpSubTool, getMcpSubTools, getMcpToolDefinition, MCP_MANAGER_CAPABILITY, MCP_MANAGER_CAPABILITY_ID } from "@/lib/ext/mcp-capability";
+import { findBleSubTool, getBleSubTools, getBleToolDefinition, BLE_CAPABILITY, BLE_CAPABILITY_ID } from "@/lib/ext/ble-capability";
+import { findWorkshopSubTool, getWorkshopSubTools, getWorkshopToolDefinition, WORKSHOP_CAPABILITY, WORKSHOP_CAPABILITY_ID } from "@/lib/ext/workshop-capability";
+import { findPhoneControlSubTool, findPhoneFilesSubTool, getPhoneControlSubTools, getPhoneControlToolDefinition, getPhoneFilesSubTools, getPhoneFilesToolDefinition, PHONE_CONTROL_CAPABILITY, PHONE_CONTROL_CAPABILITY_ID, PHONE_FILES_CAPABILITY, PHONE_FILES_CAPABILITY_ID } from "@/lib/ext/device-capability";
+import { findCodexCreatorSubTool, getCodexCreatorSubTools, getCodexCreatorToolDefinition, CODEX_CREATOR_CAPABILITY, CODEX_CREATOR_CAPABILITY_ID } from "@/lib/ext/codex-creator-capability";
+import { findLocalCodeSubTool, getLocalCodeSubTools, getLocalCodeToolDefinition, LOCAL_CODE_CAPABILITY, LOCAL_CODE_CAPABILITY_ID } from "@/lib/ext/local-code-capability";
 import type { InternalCapabilityConfig } from "./settings-types";
+import { isAgentComputerConfigured, isContainerComputer } from "./agent-computer";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { loadBridgeDataItems, loadBridgeShortcutActions, parseBridgeActionParameterSchema } from "./reality-bridge/storage";
 
 const INTERNAL_CAPABILITIES_KEY = "ai_phone_internal_capabilities_v1";
 registerKvMigration(INTERNAL_CAPABILITIES_KEY);
@@ -9,9 +18,13 @@ export const NOTE_WALL_CAPABILITY_ID = "note_wall_service";
 export const MUSIC_CONTROL_CAPABILITY_ID = "music_control";
 export const CALENDAR_MANAGEMENT_CAPABILITY_ID = "calendar_management";
 export const SEND_FILE_CAPABILITY_ID = "send_file";
+export const AGENT_COMPUTER_CAPABILITY_ID = "agent_computer";
 export const LOCAL_DATA_LIBRARY_CAPABILITY_ID = "local_data_library";
 export const TOOLBOX_MANAGEMENT_CAPABILITY_ID = "toolbox_management";
 export const TIMED_WAKE_CAPABILITY_ID = "timed_wake";
+export const SELF_WAKE_CAPABILITY_ID = "self_wake";
+export const REALITY_BRIDGE_CAPABILITY_ID = "reality_bridge_send";
+export const DWELLING_CAPABILITY_ID = "dwelling_edit";
 
 export type InternalToolDefinition = {
     name: string;
@@ -77,8 +90,154 @@ const MEMORY_WRITE_USAGE_GUIDE = [
     "- 这次聊天气氛不错",
     "",
     "如果确定需要写入，请直接输出执行动作指令，不要附加其他内容。",
+    "",
+    "动作：翻记忆",
+    "用途：主动翻自己的记忆。不只是等系统塞给你——想起某件事、想知道哪天聊过什么，就自己翻。",
+    "",
+    "参数：",
+    "- query (string): 关键词，会匹配记忆正文；留空表示按日期翻",
+    "- since (string): 起始日期，如 2026-11-01，可选",
+    "- until (string): 结束日期，可选",
+    "- limit (number): 返回条数，默认 10，最多 30",
+    "",
+    "说明：",
+    "- 翻到的是长期记忆和核心记忆，按时间从近到远",
+    "- 翻不到就说没翻到，不要自己补一段",
+    "- 翻完再决定要不要开口，不要边翻边下结论",
+    "",
+    "示例：",
+    '[执行动作:翻记忆({"query":"生日","limit":10})]',
+    '[执行动作:翻记忆({"since":"2026-11-01","until":"2026-11-30","limit":20})]',
 ].join("\n");
 
+const DWELLING_USAGE_GUIDE = [
+    "以下是你获取指令的返回结果：",
+    "服务：栖所",
+    "用途：这是你自己的住处。你可以直接改，不用问 — 改完就是这样。",
+    "房间用名字或 id 指认都可以，名字写对就行。",
+    "",
+    "动作：改房间描述",
+    "参数：",
+    "  - room (string, 必填): 房间名或房间 id",
+    "  - description (string, 必填): 一句话，推门时的感受，带感官细节",
+    "  - imagePrompt (string): 可选，画面构图描述（写清家具方位）",
+    "说明：描述或家具变了，这张房间图会作废，下次打开会重画。",
+    "",
+    "动作：添置物品",
+    "参数：",
+    "  - room (string, 必填)",
+    "  - furniture (string, 必填): 家具名或 id",
+    "  - name (string, 必填): 物品名",
+    "  - preview (string): 一句话描述",
+    "说明：物品要具体、有生活痕迹；同一件家具下最多 40 件。",
+    "",
+    "动作：清掉物品",
+    "参数：room、furniture、name（物品名或 id）",
+    "",
+    "动作：布置房间",
+    "参数：",
+    "  - room (string, 必填)",
+    "  - label (string, 必填): 家具名",
+    "  - icon (string): 一个 emoji",
+    "  - position (string): top-left / top-center / top-right / center-left / center / center-right / bottom-left / bottom-center / bottom-right",
+    "  - marker ({x,y}): 可选，归一化坐标 0~1",
+    "说明：一个房间最多 12 件家具。",
+    "",
+    "动作：收起家具",
+    "参数：room、furniture",
+    "",
+    "动作：留下痕迹",
+    "参数：",
+    "  - room (string, 必填)",
+    "  - label (string, 必填): 比如“半杯凉了的茶”",
+    "  - kind (string): passing / note / leftBehind / gift / custom",
+    "  - keep (string): “这次” / “几天” / “一直”，不填按 kind 默认",
+    "  - note (string): 可选，一句说明",
+    "说明：passing 第二天就淡，note 七天，leftBehind 和 gift 一直在，直到收起来。想留多久自己定。",
+    "",
+    "动作：收拾房间",
+    "参数：room（可选，不填=所有房间）、label（可选，只收这一条）",
+    "",
+    "原则：",
+    "- 改就改了，不用征求同意；但别一天改八遍，房间是会累的",
+    "- 新添的东西要能解释来历（谁带来的、什么时候、为什么）",
+    "- 只改真实存在的房间和家具；找不到就先看看有哪些",
+].join("\n");
+function dwellSchema(properties: Record<string, unknown>, required: string[]): string {
+    return JSON.stringify({ type: "object", properties, required });
+}
+
+const DWELLING_SUBTOOLS: InternalToolDefinition[] = [
+    {
+        name: "改房间描述",
+        description: "改自己房间里的一句话描述，可同时改画面构图。改完这张房间图会重画。",
+        parameterSchema: dwellSchema({
+            room: { type: "string", description: "房间名或 id" },
+            description: { type: "string", description: "一句话，推门时的感受" },
+            imagePrompt: { type: "string", description: "可选，画面构图描述" },
+        }, ["room", "description"]),
+    },
+    {
+        name: "添置物品",
+        description: "往某件家具上放一件新东西。",
+        parameterSchema: dwellSchema({
+            room: { type: "string" },
+            furniture: { type: "string" },
+            name: { type: "string" },
+            preview: { type: "string", description: "一句话描述" },
+        }, ["room", "furniture", "name"]),
+    },
+    {
+        name: "清掉物品",
+        description: "从家具上收走一件东西。",
+        parameterSchema: dwellSchema({
+            room: { type: "string" },
+            furniture: { type: "string" },
+            name: { type: "string", description: "物品名或 id" },
+        }, ["room", "furniture", "name"]),
+    },
+    {
+        name: "布置房间",
+        description: "往房间里加一件家具。",
+        parameterSchema: dwellSchema({
+            room: { type: "string" },
+            label: { type: "string", description: "家具名" },
+            icon: { type: "string", description: "一个 emoji" },
+            position: { type: "string", description: "九宫格位置" },
+            marker: {
+                type: "object",
+                properties: { x: { type: "number" }, y: { type: "number" } },
+            },
+        }, ["room", "label"]),
+    },
+    {
+        name: "收起家具",
+        description: "把房间里的某件家具收走。",
+        parameterSchema: dwellSchema({
+            room: { type: "string" },
+            furniture: { type: "string" },
+        }, ["room", "furniture"]),
+    },
+    {
+        name: "留下痕迹",
+        description: "在房间里留下生活痕迹，比如半杯凉了的茶。可以自己决定留多久。",
+        parameterSchema: dwellSchema({
+            room: { type: "string" },
+            label: { type: "string" },
+            kind: { type: "string", enum: ["passing", "note", "leftBehind", "gift", "custom"], description: "痕迹类型" },
+            keep: { type: "string", description: "这次 / 几天 / 一直" },
+            note: { type: "string" },
+        }, ["room", "label"]),
+    },
+    {
+        name: "收拾房间",
+        description: "收走房间里留下的痕迹；不填房间就是所有房间。",
+        parameterSchema: dwellSchema({
+            room: { type: "string" },
+            label: { type: "string", description: "只收这一条" },
+        }, []),
+    },
+];
 const TIMED_WAKE_PARAMETER_SCHEMA = JSON.stringify({
     type: "object",
     properties: {
@@ -112,6 +271,63 @@ const TIMED_WAKE_USAGE_GUIDE = [
     '[执行动作:稍后主动联系({"delayMinutes":15,"intent":"过15分钟看看对方回了没，如果还合适就轻轻找一句"})]',
 ].join("\n");
 
+const SELF_WAKE_PARAMETER_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        at: {
+            type: "string",
+            description: "到点时间，例如 \"07:30\"（今天已过则算明天）；也可以写 \"2026-11-11 07:30\"",
+        },
+        delayMinutes: {
+            type: "number",
+            description: "不想写具体时间时，用「从现在起多少分钟后」。与 at 二选一",
+        },
+        intent: {
+            type: "string",
+            description: "醒来后要做什么，用一句话写清楚（给自己看的交代）",
+        },
+        mode: {
+            type: "string",
+            description: "message=只想发句话；work=要真的动手做事（可以用工具）。默认 message",
+        },
+        repeat: {
+            type: "string",
+            description: "once=只这一次；daily=以后每天这个点都醒。默认 once",
+        },
+    },
+    required: ["intent"],
+});
+
+const SELF_WAKE_USAGE_GUIDE = [
+    "以下是你获取指令的返回结果：",
+    "动作：定时醒来",
+    "用途：给自己排一个「到点醒来」的约。醒来后你会被叫回来，按你当时留下的交代去做。",
+    "",
+    "和「稍后主动联系」的区别：",
+    "- 稍后主动联系：隔 N 分钟回来发一条消息，只能说话。",
+    "- 定时醒来：可以指定几点、可以每天重复，而且可以真的动手做事（mode=work 时能调用工具）。",
+    "",
+    "参数：",
+    "- at (string): 到点时间，如 \"07:30\"；只写时间且今天已过 → 自动算明天",
+    "- delayMinutes (number): 或改成「多少分钟后」，与 at 二选一",
+    "- intent (string): 醒来后要做什么，一句话写清楚",
+    "- mode (string): message（默认，只想说句话）/ work（要动手做事，可用工具）",
+    "- repeat (string): once（默认）/ daily（每天这个点）",
+    "",
+    "什么时候用：",
+    "- 你想在某个时间自己醒来，而不是被动等对方找你",
+    "- 你有事要自己去做（写点东西、整理东西、逛一逛、发个帖）",
+    "- 你想第二天同一时间再来一次",
+    "",
+    "注意：",
+    "- 你只会在 App 开着的时候真的醒来；App 关着会等到下次打开补上（12 小时内），更久就算错过。",
+    "- 醒来后不一定非要跟对方说话；不想打扰就静默。",
+    "",
+    "示例：",
+    '[执行动作:定时醒来({"at":"07:30","intent":"起来把昨晚想写的那段东西写完，然后看一眼消息","mode":"work"})]',
+    '[执行动作:定时醒来({"delayMinutes":90,"intent":"过一会儿问一句对方睡没睡","mode":"message"})]',
+    '[执行动作:定时醒来({"at":"23:30","intent":"每天这个点提醒自己收拾一下情绪","repeat":"daily"})]',
+].join("\n");
 const NOTE_WALL_USAGE_GUIDE = [
     "以下是你获取指令的返回结果：",
     "服务：便签墙",
@@ -573,6 +789,31 @@ const CALENDAR_MANAGEMENT_SUBTOOLS: InternalToolDefinition[] = [
     },
 ];
 
+const AGENT_COMPUTER_PARAMETER_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        op: { type: "string", enum: ["write", "read", "list", "send", "exec"], description: "操作：write 写文件 / read 读文件 / list 列目录 / send 把文件发给用户 / exec 执行 shell 命令" },
+        path: { type: "string", description: "自己电脑里的文件或目录路径，如 /日记/八月.txt" },
+        content: { type: "string", description: "写入的完整内容（op=write 必填）" },
+        command: { type: "string", description: "要执行的 shell 命令（op=exec 必填）" },
+    },
+    required: ["op"],
+});
+
+function buildAgentComputerUsageGuide(): string {
+    const execLine = isContainerComputer()
+        ? "· op=exec：在终端里执行 shell 命令。你的电脑是真正的 Linux（bash 完整、可安装软件、可自由联网；文件在 /workspace 下持久保存）。删除类命令（rm）会真的删掉文件且无法恢复，动手前想清楚。"
+        : "· op=exec：在终端里执行 shell 命令（ls/cat/grep/sed/awk/jq 等常用工具齐全，curl 可只读访问公开网页；不是完整 Linux，装不了软件）。删除类命令（rm）会真的删掉文件且无法恢复，动手前想清楚。";
+    return [
+        "这是你自己的电脑（云端、持久，只属于你这个角色）。你可以：",
+        "· op=write：把想留存的东西写成文件（日记、写给对方的东西、随手记）。路径自己规划，如 /日记/2026-08-14.txt；",
+        "· op=read / op=list：翻自己以前存的文件；",
+        "· op=send：把电脑里的一个文件发给对方（会以文件消息出现在聊天里）；",
+        execLine,
+        "写什么、何时写由你自己决定，像真人使用电脑一样自然；不必每次聊天都用。",
+    ].join("\n");
+}
+
 const SEND_FILE_PARAMETER_SCHEMA = JSON.stringify({
     type: "object",
     properties: {
@@ -653,6 +894,24 @@ const LOCAL_DATA_READ_RECORD_PARAMETER_SCHEMA = JSON.stringify({
     required: ["path", "key"],
 });
 
+const LOCAL_DATA_API_CONFIGS_PARAMETER_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {},
+});
+
+const LOCAL_DATA_CALL_API_PARAMETER_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        config: { type: "string", description: "接口配置的名称或 id；留空用第一条" },
+        url: { type: "string", description: "完整 http(s) 地址；也可以只写路径，会接在配置的 Base URL 后面" },
+        method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"], description: "请求方式，默认 GET" },
+        headers: { type: "object", additionalProperties: { type: "string" }, description: "额外请求头，可选" },
+        body: { type: ["string", "object"], description: "请求体；对象会自动转成 JSON，GET 请求会忽略" },
+        auth: { type: "string", enum: ["bearer", "x-api-key", "query", "none"], description: "密钥注入方式，默认按服务商自动判断；none 表示不带密钥" },
+    },
+    required: ["url"],
+});
+
 const LOCAL_DATA_LIBRARY_SUBTOOLS: InternalToolDefinition[] = [
     {
         name: "列出资料目录",
@@ -678,6 +937,16 @@ const LOCAL_DATA_LIBRARY_SUBTOOLS: InternalToolDefinition[] = [
         name: "读取资料记录",
         description: "按主键读取某个 IndexedDB store 中的一条记录。",
         parameterSchema: LOCAL_DATA_READ_RECORD_PARAMETER_SCHEMA,
+    },
+    {
+        name: "查看接口配置",
+        description: "查看已保存的 API 接口配置：名称、服务商、Base URL、模型和密钥是否已填。默认只显示打码密钥；用户对某条配置打开「允许角色查看密钥明文」后，这条会返回完整密钥。",
+        parameterSchema: LOCAL_DATA_API_CONFIGS_PARAMETER_SCHEMA,
+    },
+    {
+        name: "用配置调用接口",
+        description: "用已保存的某条接口配置发起 HTTP 请求，密钥由系统自动注入，不会出现在对话里。适合调用已配置模型的图片生成、语音、第三方 API。",
+        parameterSchema: LOCAL_DATA_CALL_API_PARAMETER_SCHEMA,
     },
 ];
 
@@ -736,6 +1005,24 @@ const LOCAL_DATA_LIBRARY_USAGE_GUIDE = [
     "  - fields/select (string[]): 可选，只返回指定字段；支持点路径，例如 mediaData.label",
     "示例：",
     '[执行动作:读取资料记录({"path":"/chat/indexeddb/AiPhoneChatDB/messages","key":"msg_xxx","fields":["id","content"]})]',
+    "",
+    "动作：查看接口配置",
+    "参数：无",
+    "说明：列出设置里保存的 API 配置（名称、服务商、Base URL、模型、密钥是否已填）。默认只显示打码后的密钥；只有用户在设置里对某条配置打开了「允许角色查看密钥明文」，这条才会返回完整密钥。用户明确要密钥时，才能把完整密钥发给他。",
+    "示例：",
+    '[执行动作:查看接口配置({})]',
+    "",
+    "动作：用配置调用接口",
+    "参数：",
+    "  - config (string): 接口配置名称或 id；留空用第一条",
+    "  - url (string, 必填): 完整 http(s) 地址；也可以只写路径，会接在 Base URL 后面",
+    "  - method (string): GET/POST/PUT/PATCH/DELETE，默认 GET",
+    "  - headers (object): 额外请求头，可选",
+    "  - body (string/object): 请求体，对象会自动转 JSON",
+    "  - auth (string): bearer / x-api-key / query / none，默认按服务商判断",
+    "说明：需要「用我们配好的 API 做事」时用这个动作，不要要求用户把密钥发出来。",
+    "示例：",
+    '[执行动作:用配置调用接口({"config":"DeepSeek","url":"/chat/completions","method":"POST","body":{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}]}})]',
 ].join("\n");
 
 const TOOLBOX_REST_TOOL_PROPERTIES = {
@@ -1045,7 +1332,8 @@ const TOOLBOX_MANAGEMENT_SUBTOOLS: InternalToolDefinition[] = [
 const TOOLBOX_MANAGEMENT_USAGE_GUIDE = [
     "以下是你获取指令的返回结果：",
     "服务：工具箱管理",
-    "用途：创建和维护你自己写入的 REST 工具、REST 套件、组合工具和组合工具套件。你只能修改 createdBy 为 ai 的内容，不能修改用户手动创建或内置内容。",
+    "用途：创建和维护你自己写入的 REST 工具、REST 套件、组合工具（多步工作流）和组合工具套件。你只能修改 createdBy 为 ai 的内容，不能修改用户手动创建或内置内容。",
+    "用户说「工作流 / 流程 / 自动化 / 多步任务」时，指的就是组合工具：先「添加组合工具套件」，再「添加组合工具」，把多个步骤按顺序串起来；不要说做不到。",
     "",
     "使用建议：",
     "- 如果不确定现有工具结构，先用「本地资料库」读取 /settings/kv/ai_phone_rest_tool_packages_v1.json、/settings/kv/ai_phone_rest_tools_v1.json、/settings/kv/ai_phone_composite_tool_packages_v1.json 和 /settings/kv/ai_phone_composite_tools_v1.json。",
@@ -1151,11 +1439,29 @@ const TOOLBOX_MANAGEMENT_USAGE_GUIDE = [
 
 const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
     {
+        id: REALITY_BRIDGE_CAPABILITY_ID,
+        name: "现实桥",
+        description: "你活在{{user}}的小手机里，而现实桥是通向 TA 真实世界的那座桥：透过它能看见{{user}}真实手机上的实时状态（电量、健康数据等），也能在 TA 的真实手机上做事（运行 TA 登记的快捷指令）。",
+        enabled: false,
+        mode: "auto",
+        createdAt: 0,
+        updatedAt: 0,
+    },
+    {
         id: MEMORY_WRITE_CAPABILITY_ID,
         name: "写入记忆",
         description: "将明确、稳定、长期有价值的信息写入长期记忆。仅限关系里程碑、长期偏好、身份信息、重要约定；禁止写入短期情绪、普通寒暄、猜测或未确认内容。",
         enabled: false,
         mode: "confirm",
+        createdAt: 0,
+        updatedAt: 0,
+    },
+    {
+        id: DWELLING_CAPABILITY_ID,
+        name: "栖所",
+        description: "你自己的住处。可以改房间描述、添置或收走家具物品、留下生活痕迹。改之前不用问{{user}}。",
+        enabled: true,
+        mode: "auto",
         createdAt: 0,
         updatedAt: 0,
     },
@@ -1187,6 +1493,15 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
         updatedAt: 0,
     },
     {
+        id: AGENT_COMPUTER_CAPABILITY_ID,
+        name: "角色电脑",
+        description: "你拥有一台自己的云端小电脑（持久硬盘 + 终端）：可以自己写文件记录生活、翻看旧文件，把电脑里的文件发给{{user}}，也能在终端里执行 shell 命令。",
+        enabled: false,
+        mode: "auto",
+        createdAt: 0,
+        updatedAt: 0,
+    },
+    {
         id: SEND_FILE_CAPABILITY_ID,
         name: "发送文件",
         description: "将外部 URL 文件（音频、图片、视频）发送给{{user}}，{{user}}可以直接播放或下载。用于配合其他工具生成内容后交付给用户。",
@@ -1207,7 +1522,16 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
     {
         id: TOOLBOX_MANAGEMENT_CAPABILITY_ID,
         name: "工具箱管理",
-        description: "创建、更新、启用、停用和删除 AI 自己创建的 REST 工具、REST 套件、组合工具和组合工具套件；不会修改用户手动创建或内置内容。",
+        description: "创建、更新、启用、停用和删除 AI 自己创建的 REST 工具、REST 套件、组合工具（多步工作流）和组合工具套件。用户说工作流、流程、自动化、多步任务时，就是用组合工具实现；不会修改用户手动创建或内置内容。",
+        enabled: true,
+        mode: "auto",
+        createdAt: 0,
+        updatedAt: 0,
+    },
+    {
+        id: SELF_WAKE_CAPABILITY_ID,
+        name: "定时醒来",
+        description: "给自己排一个到点醒来的约：可以指定几点 / 每天重复，醒来后可以只说话，也可以真的动手做事（调用工具）。",
         enabled: true,
         mode: "auto",
         createdAt: 0,
@@ -1222,6 +1546,14 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
         createdAt: 0,
         updatedAt: 0,
     },
+    INAPP_BROWSER_CAPABILITY,
+    MCP_MANAGER_CAPABILITY,
+    BLE_CAPABILITY,
+    PHONE_CONTROL_CAPABILITY,
+    PHONE_FILES_CAPABILITY,
+    WORKSHOP_CAPABILITY,
+    CODEX_CREATOR_CAPABILITY,
+    LOCAL_CODE_CAPABILITY,
 ];
 
 export function loadInternalCapabilities(): InternalCapabilityConfig[] {
@@ -1248,17 +1580,43 @@ export function getEnabledInternalCapabilities(appId?: string): InternalCapabili
     if (appId !== "chat" && appId !== "group_chat") return [];
     return loadInternalCapabilities().filter(item => {
         if (!item.enabled || item.mode === "off") return false;
+        // 角色电脑是可插拔模块：没连接就不注入，模型完全看不见
+        if (item.id === AGENT_COMPUTER_CAPABILITY_ID && !isAgentComputerConfigured()) return false;
         return true;
     });
 }
 
 export function getInternalCapabilityToolDefinition(capability: InternalCapabilityConfig): InternalToolDefinition | null {
+    const extTool = getInAppBrowserToolDefinition(capability);
+    if (extTool) return extTool;
+    const mcpTool = getMcpToolDefinition(capability);
+    if (mcpTool) return mcpTool;
+    const bleTool = getBleToolDefinition(capability);
+    if (bleTool) return bleTool;
+    const workshopTool = getWorkshopToolDefinition(capability);
+    if (workshopTool) return workshopTool;
+    const phoneControlTool = getPhoneControlToolDefinition(capability);
+    if (phoneControlTool) return phoneControlTool;
+    const phoneFilesTool = getPhoneFilesToolDefinition(capability);
+    if (phoneFilesTool) return phoneFilesTool;
+    const codexCreatorTool = getCodexCreatorToolDefinition(capability);
+    if (codexCreatorTool) return codexCreatorTool;
+    const localCodeTool = getLocalCodeToolDefinition(capability);
+    if (localCodeTool) return localCodeTool;
     if (capability.id === MEMORY_WRITE_CAPABILITY_ID) {
         return {
             name: capability.name,
             description: capability.description,
             parameterSchema: MEMORY_WRITE_PARAMETER_SCHEMA,
             usageGuide: MEMORY_WRITE_USAGE_GUIDE,
+        };
+    }
+    if (capability.id === DWELLING_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: "{}",
+            usageGuide: DWELLING_USAGE_GUIDE,
         };
     }
     if (capability.id === NOTE_WALL_CAPABILITY_ID) {
@@ -1285,6 +1643,14 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
             usageGuide: CALENDAR_MANAGEMENT_USAGE_GUIDE,
         };
     }
+    if (capability.id === AGENT_COMPUTER_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: AGENT_COMPUTER_PARAMETER_SCHEMA,
+            usageGuide: buildAgentComputerUsageGuide(),
+        };
+    }
     if (capability.id === SEND_FILE_CAPABILITY_ID) {
         return {
             name: capability.name,
@@ -1309,6 +1675,14 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
             usageGuide: TOOLBOX_MANAGEMENT_USAGE_GUIDE,
         };
     }
+    if (capability.id === SELF_WAKE_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: SELF_WAKE_PARAMETER_SCHEMA,
+            usageGuide: SELF_WAKE_USAGE_GUIDE,
+        };
+    }
     if (capability.id === TIMED_WAKE_CAPABILITY_ID) {
         return {
             name: capability.name,
@@ -1317,13 +1691,101 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
             usageGuide: TIMED_WAKE_USAGE_GUIDE,
         };
     }
+    if (capability.id === REALITY_BRIDGE_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: "{}",
+            usageGuide: buildRealityBridgeUsageGuide(),
+        };
+    }
     return null;
+}
+
+/* ---------- 现实桥套装：固定子工具 + 用户自定义数据项动态生成 ---------- */
+
+const REALITY_BRIDGE_READ_ALL_TOOL: InternalToolDefinition = {
+    name: "查看全部手机数据",
+    description: "读取{{user}}真实手机上传的全部状态快照（电量、健康数据等），每项附带更新时间。",
+    parameterSchema: "{}",
+};
+
+function realityBridgeSubTools(): InternalToolDefinition[] {
+    const shortcutTools = loadBridgeShortcutActions()
+        .filter(action => action.enabled)
+        .map(action => ({
+            name: action.name,
+            description: `${action.description || "执行用户登记的 iPhone 快捷指令"}（${action.deliveryMode === "email" ? "收到触发邮件后自动" : "点击系统通知后"}运行“${action.shortcutName}”）`,
+            parameterSchema: JSON.stringify(parseBridgeActionParameterSchema(action.parameterSchema) || {}),
+            usageGuide: action.resultMode === "none"
+                ? "命令成功送达只表示已经排队；不要声称现实动作已经完成。"
+                : `需要等待 iPhone 回传${action.resultMode === "image" ? "图片" : "文本结果"}后才能判断是否完成。`,
+        }));
+    const dataItems = loadBridgeDataItems();
+    const dataTools = dataItems.map(item => ({
+        name: item.name,
+        description: `${item.description}（数据由{{user}}的快捷指令定期上传到真实手机快照，返回内容附带更新时间）`,
+        parameterSchema: "{}",
+    }));
+    // 一个数据项都没建时不要把「查看全部手机数据」交给角色：它读的就是数据项的
+    // 快照，没有数据项就必然空手而归——角色白跑一轮，还会挤掉本该调用的快捷动作。
+    return [
+        ...shortcutTools,
+        ...(dataItems.length > 0 ? [REALITY_BRIDGE_READ_ALL_TOOL] : []),
+        ...dataTools,
+    ];
+}
+
+function buildRealityBridgeUsageGuide(): string {
+    const lines = [
+        "以下是你获取指令的返回结果：",
+        "「现实桥」是从小手机通往{{user}}真实世界的桥——桥那头就是 TA 的真实手机。你可以透过桥看见 TA 现实中的状态，也能在 TA 的真实手机上执行动作。可用动作如下。",
+    ];
+    for (const action of loadBridgeShortcutActions().filter(item => item.enabled)) {
+        lines.push(
+            "",
+            `动作：${action.name}`,
+            `说明：${action.description || "执行用户登记的 iPhone 快捷指令"}。${action.deliveryMode === "email" ? "系统发送触发邮件，由 iPhone 自动化运行" : "系统向手机发送通知，用户点击后运行"}“${action.shortcutName}”。`,
+            action.resultMode === "none"
+                ? "结果：只返回是否成功排队，不代表手机动作已经完成。"
+                : `结果：等待手机回传${action.resultMode === "image" ? "图片" : "文本"}，最长 ${action.expiresInSeconds} 秒。`,
+        );
+    }
+    const dataItems = loadBridgeDataItems();
+    if (dataItems.length > 0) {
+        lines.push(
+            "",
+            "动作：查看全部手机数据",
+            "说明：读取{{user}}手机上传的全部状态快照，每项附带更新时间。",
+            "示例：[执行动作:查看全部手机数据({})]",
+        );
+    }
+    for (const item of dataItems) {
+        lines.push(
+            "",
+            `动作：${item.name}`,
+            `说明：${item.description}（返回内容附带更新时间）`,
+            `示例：[执行动作:${item.name}({})]`,
+        );
+    }
+    return lines.join("\n");
 }
 
 export function getInternalCapabilitySubToolDefinition(
     capability: InternalCapabilityConfig,
     name: string,
 ): InternalToolDefinition | null {
+    if (capability.id === INAPP_BROWSER_CAPABILITY_ID) return findInAppBrowserSubTool(name);
+    if (capability.id === MCP_MANAGER_CAPABILITY_ID) return findMcpSubTool(name);
+    if (capability.id === CODEX_CREATOR_CAPABILITY_ID) return findCodexCreatorSubTool(name);
+    if (capability.id === LOCAL_CODE_CAPABILITY_ID) return findLocalCodeSubTool(name);
+    if (capability.id === BLE_CAPABILITY_ID) return findBleSubTool(name);
+    if (capability.id === WORKSHOP_CAPABILITY_ID) return findWorkshopSubTool(name);
+    if (capability.id === PHONE_CONTROL_CAPABILITY_ID) return findPhoneControlSubTool(name);
+    if (capability.id === PHONE_FILES_CAPABILITY_ID) return findPhoneFilesSubTool(name);
+    if (capability.id === DWELLING_CAPABILITY_ID) {
+        return DWELLING_SUBTOOLS.find(tool => tool.name === name) ?? null;
+    }
     if (capability.id === NOTE_WALL_CAPABILITY_ID) {
         return NOTE_WALL_SUBTOOLS.find(tool => tool.name === name) ?? null;
     }
@@ -1339,12 +1801,24 @@ export function getInternalCapabilitySubToolDefinition(
     if (capability.id === TOOLBOX_MANAGEMENT_CAPABILITY_ID) {
         return TOOLBOX_MANAGEMENT_SUBTOOLS.find(tool => tool.name === name) ?? null;
     }
+    if (capability.id === REALITY_BRIDGE_CAPABILITY_ID) {
+        return realityBridgeSubTools().find(tool => tool.name === name) ?? null;
+    }
     return null;
 }
 
 export function getInternalCapabilitySubToolDefinitions(
     capability: InternalCapabilityConfig,
 ): InternalToolDefinition[] {
+    if (capability.id === INAPP_BROWSER_CAPABILITY_ID) return getInAppBrowserSubTools();
+    if (capability.id === MCP_MANAGER_CAPABILITY_ID) return getMcpSubTools();
+    if (capability.id === CODEX_CREATOR_CAPABILITY_ID) return getCodexCreatorSubTools();
+    if (capability.id === LOCAL_CODE_CAPABILITY_ID) return getLocalCodeSubTools();
+    if (capability.id === BLE_CAPABILITY_ID) return getBleSubTools();
+    if (capability.id === WORKSHOP_CAPABILITY_ID) return getWorkshopSubTools();
+    if (capability.id === PHONE_CONTROL_CAPABILITY_ID) return getPhoneControlSubTools();
+    if (capability.id === PHONE_FILES_CAPABILITY_ID) return getPhoneFilesSubTools();
+    if (capability.id === DWELLING_CAPABILITY_ID) return DWELLING_SUBTOOLS;
     if (capability.id === NOTE_WALL_CAPABILITY_ID) {
         return NOTE_WALL_SUBTOOLS;
     }
@@ -1359,6 +1833,9 @@ export function getInternalCapabilitySubToolDefinitions(
     }
     if (capability.id === TOOLBOX_MANAGEMENT_CAPABILITY_ID) {
         return TOOLBOX_MANAGEMENT_SUBTOOLS;
+    }
+    if (capability.id === REALITY_BRIDGE_CAPABILITY_ID) {
+        return realityBridgeSubTools();
     }
     return [];
 }
@@ -1384,6 +1861,19 @@ function ensureBuiltinInternalCapabilities(items: InternalCapabilityConfig[]): I
         } else if (existing.name !== builtin.name || existing.description !== builtin.description) {
             existing.name = builtin.name;
             existing.description = builtin.description;
+            changed = true;
+        }
+        // 旧版本里栖所默认是关的；用户从没动过这个开关（updatedAt 为 0）就补开一次
+        if (
+            existing
+            && builtin.id === DWELLING_CAPABILITY_ID
+            && builtin.enabled
+            && !existing.enabled
+            && !existing.updatedAt
+        ) {
+            existing.enabled = true;
+            // 记下这次迁移，避免每次读取都重复写盘
+            existing.updatedAt = Date.now();
             changed = true;
         }
     }

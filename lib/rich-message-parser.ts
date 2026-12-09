@@ -42,6 +42,19 @@ export interface ParsedAIResponse {
 
 // ── Rich-media patterns (non-global, for single match with index) ──
 
+// 零宽空格/BOM 等不可见字符不属于 \s，trim() 删不掉；模型输出在媒体标记后夹带
+// 这类字符时，会被切成一个"非空但渲染不可见"的段落，最终显示成一个空气泡。
+// 不能直接从内容里删除这些字符——U+200D 是组合 emoji 的连接符，U+200C 在部分
+// 文字里有语义——所以只在"判空"时把它们视同空白。
+const INVISIBLE_OR_WHITESPACE_ONLY_RE = new RegExp(
+    "^[\\s\\u00AD\\u034F\\u180E\\u200B-\\u200F\\u2060-\\u2064\\uFEFF]*$",
+);
+
+/** 内容是否没有任何可见字符（空串、空白、零宽字符/BOM 等的任意组合） */
+export function isInvisibleOrWhitespaceOnly(text: string): boolean {
+    return INVISIBLE_OR_WHITESPACE_ONLY_RE.test(text);
+}
+
 const C = "\\s*[：:]\\s*"; // half-width or full-width colon, allowing surrounding spaces
 
 function parseMuteMinutes(num?: string, unit?: string): number {
@@ -162,11 +175,17 @@ const RICH_PATTERNS: {
     },
     {
         regex: new RegExp(`\\[照片${C}([^\\]]+)\\]`),
-        build: (m) => ({
-            content: "",
-            mediaType: "image",
-            mediaData: { label: m[1].trim(), useReferenceImage: false },
-        }),
+        build: (m) => {
+            const label = m[1].trim();
+            return {
+                content: "",
+                mediaType: "image",
+                mediaData: {
+                    label,
+                    useReferenceImage: /(?:自拍|对镜拍|selfie)/i.test(label),
+                },
+            };
+        },
     },
     {
         regex: new RegExp(`\\[位置${C}([^\\]]+)\\]`),
@@ -522,6 +541,13 @@ function findCustomAppRichCandidate(segment: string): RichPatternCandidate | nul
 
 // ── Structured hidden block extraction ───────────────────
 
+/** 模型偶尔把 [状态栏] 写成 【状态栏】 / <状态栏> / 半角混排，统一成方括号再提取。 */
+function normalizeStatusTagVariants(text: string): string {
+    return text
+        .replace(/[【\[]\s*[\/／]?\s*状态栏\s*[】\]]/g, token => (/[\/／]/.test(token) ? "[/状态栏]" : "[状态栏]"))
+        .replace(/<\s*[\/／]?\s*状态栏\s*>/g, token => (/<\s*[\/／]/.test(token) ? "[/状态栏]" : "[状态栏]"));
+}
+
 function extractBracketBlock(text: string, tag: string): { cleaned: string; content: string } {
     let content = "";
     let cleaned = text;
@@ -584,8 +610,13 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         htmlBlockPlaceholders.push({ placeholder, original: match });
         return placeholder;
     });
-    // Protect <style>...</style> and following HTML until next double-newline + non-HTML
-    protected_ = protected_.replace(/<style[\s\S]*?<\/style>[\s\S]*?(?=\n\n[^<\x00]|$)/gi, (match) => {
+    // Protect <style>...</style> and following HTML until next double-newline + non-HTML,
+    // 或者撞上 [/状态栏]、[/内心] 的闭合标签。
+    // 闭合标签这一支不能省：AI 按契约在 [状态栏] 里直出 HTML 时，HTML 和闭合标签之间
+    // 通常只有单换行、没有空行可停，保护段就会一路吞到 $——把 [/状态栏] 连同它后面的
+    // 聊天正文一起卷进占位符。闭合标签在下面 extractBracketBlock 跑之前就没了，状态栏
+    // 提取不到，整块连标签带 HTML 全泄进气泡。（"要空一行才正常"就是撞的这里。）
+    protected_ = protected_.replace(/<style[\s\S]*?<\/style>[\s\S]*?(?=\n\n[^<\x00]|\s*\[\/(?:状态栏|内心)\]|$)/gi, (match) => {
         const placeholder = `\x00HTML_BLOCK_${htmlBlockPlaceholders.length}\x00`;
         htmlBlockPlaceholders.push({ placeholder, original: match });
         return placeholder;
@@ -608,7 +639,25 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     const actionCleaned = stripActionShells(parsedSV.cleanText);
 
     // 2. Extract display-only status panel, then inner monologue
-    const status = extractBracketBlock(actionCleaned, "状态栏");
+    const normalizedActions = normalizeStatusTagVariants(actionCleaned);
+    let status = extractBracketBlock(normalizedActions, "状态栏");
+    // 兜底：只开了 [状态栏] 没写闭合（主动消息里常见），按「到第一个空行」截一段，
+    // 避免整块状态栏原文泄进消息正文。
+    if (!status.content.trim()) {
+        const openMatch = /\[状态栏\]/.exec(normalizedActions);
+        if (openMatch) {
+            const start = openMatch.index;
+            const afterOpen = normalizedActions.slice(start + openMatch[0].length);
+            const breakAt = afterOpen.search(/\n\s*\n/);
+            const block = (breakAt >= 0 ? afterOpen.slice(0, breakAt) : afterOpen).trim();
+            if (block) {
+                status = {
+                    content: block,
+                    cleaned: (normalizedActions.slice(0, start) + (breakAt >= 0 ? afterOpen.slice(breakAt) : "")).trim(),
+                };
+            }
+        }
+    }
     const mono = extractBracketBlock(status.cleaned, "内心");
 
     // 2.1. Collapse residual blank lines left by tag extraction
@@ -641,7 +690,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         if (p.mediaType) return p;
         const display = stripTextToolDirectives(restore(p.content));
         return { ...p, content: display };
-    }).filter(p => p.mediaType || p.content);
+    }).filter(p => p.mediaType || !isInvisibleOrWhitespaceOnly(p.content));
 
     return {
         parts: cleaned,

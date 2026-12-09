@@ -1,0 +1,16 @@
+diff --git a/tsconfig.json b/tsconfig.json
+index 3b13bb6..6a55cba 100644
+--- a/tsconfig.json
++++ b/tsconfig.json
+@@ -15,7 +15,10 @@
+     "incremental": true,
+     "plugins": [{ "name": "next" }],
+     "paths": {
+-      "@/*": ["./*"]
++      "@/*": ["./*"],
++      "remark-cjk-friendly": ["./lib/ext/remark-cjk-friendly.ts"],
++      "@heroicons/react/24/solid": ["./lib/ext/heroicons-solid.tsx"],
++      "web-push": ["./lib/ext/web-push.ts"]
+     }
+   },
+   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],

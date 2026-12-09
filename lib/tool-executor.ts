@@ -1,3 +1,11 @@
+import { executeExtBrowserTool, isExtBrowserToolName } from "@/lib/ext/browser-tools";
+import { executeExtBleTool, isExtBleToolName } from "@/lib/ext/ble-tools";
+import { executeExtWorkshopTool, isExtWorkshopToolName } from "@/lib/ext/workshop-tools";
+import { executeExtPhoneControlTool, executeExtPhoneFilesTool, isExtPhoneControlToolName, isExtPhoneFilesToolName } from "@/lib/ext/device-tools";
+import { executeExtCodexCreatorTool, isExtCodexCreatorToolName } from "@/lib/ext/codex-creator-tools";
+import { executeExtLocalCodeTool, isExtLocalCodeToolName } from "@/lib/ext/local-code-tools";
+import { executeExtMcpTool, isExtMcpToolName } from "@/lib/ext/mcp-tools";
+import { executeSelfWakeTool } from "@/lib/autonomous-engine/timed-wake";
 import type {
     CompositeToolConfig,
     CompositeToolPackageConfig,
@@ -12,7 +20,9 @@ import {
     loadCompositeToolPackages,
     loadRestTools,
     loadRestToolPackages,
+    findMcpServerOwner,
     loadMcpServers,
+    loadMcpServersForCharacter,
     saveCompositeTools,
     saveCompositeToolPackages,
     saveMcpServers,
@@ -20,11 +30,18 @@ import {
     saveRestToolPackages,
     expandToolNameMacros,
     toolNameMatches,
+    getEnabledTools,
 } from "./tool-storage";
+import { buildToolActionIndex, suggestActions } from "./tool-action-index";
 import { executeCustomAppToolCall } from "./custom-app-tool-runtime";
-import { CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { callApiWithConfig, describeApiConfigs } from "./api-config-tools";
+import { characterWorkspace, agentComputerRequest, isAgentComputerConfigured } from "./agent-computer";
+import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, DWELLING_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { bridgeConnection, loadBridgeDataItems, loadBridgeShortcutActions, readAllBridgeStateSnapshots, readBridgeStateSnapshot } from "./reality-bridge/storage";
+import { createShortcutCommand, deliverShortcutCommand, waitForShortcutCommand } from "./shortcut-command-client";
 import { loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
 import type { MemoryEntry } from "./memory-types";
+import { DWELLING_ACTION_NAMES, runDwellingAction } from "./dwelling-ops";
 import { loadCharacters } from "./character-storage";
 import {
     deleteCalendarScheduleItem,
@@ -41,6 +58,7 @@ import {
     isCalendarTimeRangeAllowed,
     normalizeTime,
     parseIsoDate,
+    sanitizeScheduleEmoji,
     sortScheduleItems,
 } from "./calendar-utils";
 import type { NoteWallBoard, NoteWallComment, NoteWallNote, NoteWallSize } from "./notewall-types";
@@ -70,6 +88,10 @@ import {
 import { makeTimedWakeId, saveTimedWakeSchedule } from "./timed-wake-storage";
 import { resolveUserIdentity } from "./settings-storage";
 import { attachAbortSignal, isAbortError, throwIfAborted } from "./abort-utils";
+import {
+    deleteShortcutCommandMediaUrl,
+    registerShortcutCommandMediaCleanup,
+} from "./shortcut-command-media-client";
 
 // ── Types ─────────────────────────────────────
 
@@ -88,6 +110,12 @@ export type ToolExecutionContext = {
     characterId?: string;
     sourceEngine?: "chat" | "group_chat" | "custom_app";
     signal?: AbortSignal;
+    onShortcutCommandCreated?: (command: {
+        id: string;
+        actionName: string;
+        resultMode: "none" | "text" | "image";
+        expiresAt: string;
+    }) => Promise<boolean>;
 };
 
 function isSupportedChatToolContext(
@@ -220,6 +248,35 @@ async function proxyFetch(
     } finally {
         if (timeoutId) clearTimeout(timeoutId);
     }
+}
+
+// 直连模式：浏览器直接请求 MCP（本机/局域网地址服务端代理天然不可达且被 SSRF 防线拦截）。
+// 需要 MCP 服务器允许 CORS；仅支持 Streamable HTTP（POST）。
+async function directMcpFetch(
+    url: string,
+    options: { headers?: Record<string, string>; body?: unknown; signal?: AbortSignal },
+): Promise<{ status: number; text: string; headers: Record<string, string> }> {
+    throwIfAborted(options.signal);
+    let res: Response;
+    try {
+        res = await fetch(url, {
+            method: "POST",
+            headers: options.headers,
+            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+            signal: options.signal,
+        });
+    } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") throw err;
+        throw new Error("直连请求失败：无法连接 MCP 服务器，或被浏览器 CORS 拦截。"
+            + "请确认服务器已启动、地址端口正确，且允许了跨域（Access-Control-Allow-Origin）。");
+    }
+    const text = await res.text();
+    const headers: Record<string, string> = {};
+    const sessionId = res.headers.get("mcp-session-id");
+    if (sessionId) headers["mcp-session-id"] = sessionId;
+    const wwwAuth = res.headers.get("www-authenticate");
+    if (wwwAuth) headers["www-authenticate"] = wwwAuth;
+    return { status: res.status, text, headers };
 }
 
 function truncate(text: string): string {
@@ -435,10 +492,28 @@ async function executeSingleToolCall(
     const compositePackages = loadCompositeToolPackages();
     const compositePackageIds = new Set(compositePackages.map(pkg => pkg.id));
     const enabledCompositePackageIds = new Set(compositePackages.filter(pkg => pkg.enabled).map(pkg => pkg.id));
-    const mcpServers = loadMcpServers();
+    const mcpServers = loadMcpServersForCharacter(context?.characterId);
     const nameMacroContext = buildToolNameMacroContext(context);
 
     const tryInternal = async () => {
+        // 外挂层：内置浏览器（角色自己操作真实网页 / 发小红书）
+        if (isExtBrowserToolName(call.name)) return executeExtBrowserTool(call, context);
+        // 外挂层：含羞抱春（蓝牙直连）
+        if (isExtBleToolName(call.name)) return executeExtBleTool(call, context);
+        // 外挂层：创作工坊（把角色卡 / 世界书 / 预设 / 正则 / CSS 交给角色自己）
+        if (isExtWorkshopToolName(call.name)) return executeExtWorkshopTool(call, context);
+        // 外挂层：手机控制（无障碍看屏幕/点击/滑动）
+        if (isExtPhoneControlToolName(call.name)) return executeExtPhoneControlTool(call, context);
+        // 外挂层：文件与终端（真实存文件、跑命令）
+        if (isExtPhoneFilesToolName(call.name)) return executeExtPhoneFilesTool(call, context);
+        // 外挂层：Codex 创作（角色自己写 HTML 小程序进应用市场）
+        if (isExtCodexCreatorToolName(call.name)) return executeExtCodexCreatorTool(call, context);
+        // 外挂层：本地代码执行（角色写的 JS 在手机上真跑）
+        if (isExtLocalCodeToolName(call.name)) return executeExtLocalCodeTool(call, context);
+        // 外挂层：MCP 管理（角色自己接服务器 / 刷新 / 开关 / 删除）
+        if (isExtMcpToolName(call.name)) return executeExtMcpTool(call, context);
+        // 外挂层：定时醒来（角色给自己排到点做事）
+        if (call.name === "定时醒来" || call.name === "自己定时醒来") return executeSelfWakeTool(call, context);
         const internalResult = await executeInternalTool(call, context);
         return internalResult ? normalizeInternalToolResult(internalResult) : null;
     };
@@ -477,13 +552,33 @@ async function executeSingleToolCall(
     };
     const tryCustomApp = () => executeCustomAppToolCall(call, context, nameMacroContext);
 
+    const unknownAction = (): ToolResult => {
+        const enabled = getEnabledTools(context?.appId ?? "chat", context?.characterId);
+        const candidates = suggestActions(call.name, enabled);
+        const index = buildToolActionIndex(enabled);
+        const available = index.length > 0
+            ? index.map(entry => `${entry.tool}：${entry.actions.join("、")}`).join("\n")
+            : "（当前没有可用动作）";
+        return {
+            name: call.name || "(未知动作)",
+            success: false,
+            error: [
+                candidates.length > 0
+                    ? `动作未找到。你可能想用：${candidates.join("、")}。`
+                    : "动作未找到。",
+                "当前真实可用的动作如下，只能原样使用，不要自己造名字：",
+                available,
+            ].join("\n"),
+        };
+    };
+
     if (preferredType === "internal") {
         const result = await tryInternal();
-        return result || { name: call.name, success: false, error: "动作未找到" };
+        return result || unknownAction();
     }
-    if (preferredType === "rest") return tryRest() || { name: call.name, success: false, error: "动作未找到" };
-    if (preferredType === "mcp") return tryMcp() || { name: call.name, success: false, error: "动作未找到" };
-    if (preferredType === "composite") return tryComposite() || { name: call.name, success: false, error: "动作未找到" };
+    if (preferredType === "rest") return tryRest() || unknownAction();
+    if (preferredType === "mcp") return tryMcp() || unknownAction();
+    if (preferredType === "composite") return tryComposite() || unknownAction();
 
     const internalResult = await tryInternal();
     throwIfAborted(context?.signal);
@@ -502,7 +597,7 @@ async function executeSingleToolCall(
     throwIfAborted(context?.signal);
     if (customAppResult) return customAppResult;
 
-    return { name: call.name, success: false, error: "动作未找到" };
+    return unknownAction();
 }
 
 type CompositeStepResult = {
@@ -746,9 +841,12 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (isLocalDataToolName(call.name)) return executeLocalDataTool(call);
     if (isToolboxManagementToolName(call.name)) return executeToolboxManagementTool(call);
     if (call.name === "发送文件") return executeSendFileTool(call);
+    if (call.name === "角色电脑") return executeAgentComputerTool(call, context);
+    if (isRealityBridgeToolName(call.name)) return executeRealityBridgeTool(call, context);
     if (call.name === "稍后主动联系" || call.name === "设置定时醒来") return executeTimedWakeTool(call, context);
+    if (isDwellingToolName(call.name)) return executeDwellingTool(call, context);
 
-    if (call.name !== "写入记忆") return null;
+    if (call.name !== "写入记忆" && call.name !== "翻记忆") return null;
 
     const capability = getInternalCapability(MEMORY_WRITE_CAPABILITY_ID);
     if (!capability || !capability.enabled || capability.mode === "off") {
@@ -762,7 +860,260 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
         };
     }
 
+    if (call.name === "翻记忆") return executeMemorySearchTool(call.args, context);
+
     return executeMemoryWriteTool(call.args, capability, context);
+}
+
+function isRealityBridgeToolName(name: string): boolean {
+    return name === "查看全部手机数据"
+        || loadBridgeShortcutActions().some(item => item.enabled && item.name === name)
+        || loadBridgeDataItems().some(item => item.name === name);
+}
+
+function formatSnapshotAge(iso?: string): string {
+    if (!iso) return "";
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const min = Math.round(ms / 60_000);
+    const label = min < 1 ? "刚刚"
+        : min < 60 ? `${min} 分钟前`
+        : min < 1440 ? `${Math.round(min / 60)} 小时前`
+        : `${Math.round(min / 1440)} 天前`;
+    return `（更新于${label}）`;
+}
+
+function shortcutResultText(value: unknown): string {
+    if (typeof value === "string") return value.trim();
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>;
+        const text = record.text ?? record.message ?? record.value;
+        if (typeof text === "string" && text.trim()) return text.trim();
+    }
+    try {
+        return JSON.stringify(value ?? {});
+    } catch {
+        return String(value ?? "");
+    }
+}
+
+async function shortcutResultMedia(
+    value: unknown,
+    commandId: string,
+    retainRemote = false,
+): Promise<MediaAttachment[] | undefined> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const rawUrl = record.mediaUrl ?? record.imageUrl ?? record.url;
+    const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    if (!/^https?:\/\//i.test(url)) return undefined;
+    const rawType = String(record.mediaType ?? record.type ?? "image").toLowerCase();
+    const type: MediaAttachment["type"] = rawType === "audio" || rawType === "video" || rawType === "file" ? rawType : "image";
+    const managedImage = type === "image" && typeof record.storagePath === "string" && record.storagePath.length > 0;
+    let attachmentUrl = url;
+    try {
+        if (managedImage) {
+            const response = await fetch(url, { cache: "no-store" });
+            if (response.ok) {
+                const blob = await response.blob();
+                const mime = response.headers.get("content-type") || blob.type || "image/jpeg";
+                if (!mime.toLowerCase().startsWith("image/") || blob.size === 0) {
+                    throw new Error("图片响应内容无效。");
+                }
+                attachmentUrl = await storeMediaBlob(blob, mime, type);
+                if (retainRemote) registerShortcutCommandMediaCleanup(commandId, url);
+                else deleteShortcutCommandMediaUrl(url);
+            } else {
+                throw new Error(`图片下载返回 ${response.status}。`);
+            }
+        }
+    } catch (error) {
+        if (managedImage) {
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error(`快捷指令图片读取失败：${detail}`);
+        }
+    }
+    return [{ type, url: attachmentUrl, title: typeof record.title === "string" ? record.title.slice(0, 120) : undefined }];
+}
+
+async function executeRealityBridgeTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(REALITY_BRIDGE_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return { name: call.name, success: false, error: "「现实桥」能力未启用（工具箱 → 内置能力）" };
+    }
+
+    const shortcutAction = loadBridgeShortcutActions().find(item => item.enabled && item.name === call.name);
+    if (shortcutAction) {
+        try {
+            const created = await createShortcutCommand(
+                shortcutAction,
+                call.args || {},
+                context?.signal,
+                { deferDelivery: shortcutAction.resultMode !== "none" && Boolean(context?.onShortcutCommandCreated) },
+            );
+            if (shortcutAction.resultMode === "none") {
+                if (!created.delivered) {
+                    return {
+                        name: call.name,
+                        success: false,
+                        error: shortcutAction.deliveryMode === "email"
+                            ? "快捷动作邮件未能送达。"
+                            : "当前账号没有可用的 Web Push 订阅，无法启动 iPhone 快捷指令。",
+                        userNotice: "快捷动作未送达 iPhone",
+                    };
+                }
+                return {
+                    name: call.name,
+                    success: true,
+                    data: shortcutAction.deliveryMode === "email"
+                        ? `已发送“${shortcutAction.shortcutName}”自动化触发邮件（命令 ${created.command.id}）。`
+                        : `已向 iPhone 发送“${shortcutAction.shortcutName}”运行通知，等待用户点击执行（命令 ${created.command.id}）。`,
+                    userNotice: shortcutAction.deliveryMode === "email"
+                        ? `已发送「${shortcutAction.name}」触发邮件`
+                        : `已发送「${shortcutAction.name}」到 iPhone`,
+                };
+            }
+
+            let continuationArmed = false;
+            try {
+                continuationArmed = await context?.onShortcutCommandCreated?.({
+                    id: created.command.id,
+                    actionName: shortcutAction.name,
+                    resultMode: shortcutAction.resultMode,
+                    expiresAt: created.command.expiresAt,
+                }) ?? false;
+            } catch (err) {
+                console.warn("[RealityBridge] shortcut continuation arm failed:", err);
+            }
+
+            const delivery = created.deferred
+                ? await deliverShortcutCommand(created.command.id, context?.signal)
+                : created;
+            if (!delivery.delivered) {
+                return {
+                    name: call.name,
+                    success: false,
+                    error: shortcutAction.deliveryMode === "email"
+                        ? "快捷动作邮件未能送达。"
+                        : "当前账号没有可用的 Web Push 订阅，无法启动 iPhone 快捷指令。",
+                    userNotice: "快捷动作未送达 iPhone",
+                };
+            }
+
+            const completed = await waitForShortcutCommand(created.command.id, created.command.expiresAt, context?.signal);
+            if (completed.status !== "succeeded") {
+                const reason = completed.error || (completed.status === "expired" ? "等待手机执行超时" : `命令状态：${completed.status}`);
+                return { name: call.name, success: false, error: reason, userNotice: `「${shortcutAction.name}」未完成` };
+            }
+            const text = shortcutResultText(completed.result) || "快捷指令已执行成功。";
+            return {
+                name: call.name,
+                success: true,
+                data: text.slice(0, 2000),
+                mediaAttachments: await shortcutResultMedia(completed.result, completed.id, continuationArmed),
+                userNotice: `「${shortcutAction.name}」已完成`,
+            };
+        } catch (err) {
+            if (isAbortError(err)) throw err;
+            return { name: call.name, success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+    }
+
+    const { config, ready } = bridgeConnection();
+    if (!ready) {
+        return { name: call.name, success: false, error: "现实桥未连接（需要先在数据管理里配置云端备份的 Supabase）" };
+    }
+
+    if (call.name === "查看全部手机数据") {
+        try {
+            const snapshots = await readAllBridgeStateSnapshots(config);
+            if (snapshots.length === 0) {
+                return { name: call.name, success: true, data: "手机还没有上传过任何状态快照（需要先配置上传快捷指令）" };
+            }
+            const items = loadBridgeDataItems();
+            const lines = snapshots.map(snapshot => {
+                const item = items.find(entry => entry.key === snapshot.key);
+                return `【${item?.name || snapshot.key}】${snapshot.text}${formatSnapshotAge(snapshot.updatedAt)}`;
+            });
+            return { name: call.name, success: true, data: lines.join("\n") };
+        } catch (err) {
+            return { name: call.name, success: false, error: err instanceof Error ? err.message : String(err) };
+        }
+    }
+
+    // 用户自定义数据项：按工具名找到对应快照读取
+    const item = loadBridgeDataItems().find(entry => entry.name === call.name);
+    if (!item) {
+        return { name: call.name, success: false, error: "未找到该数据项（可能已被删除）" };
+    }
+    try {
+        const snapshot = await readBridgeStateSnapshot(config, item.key);
+        if (!snapshot) {
+            return {
+                name: call.name,
+                success: true,
+                data: `「${item.name}」还没有数据：手机尚未上传过 ${item.key}.json（请检查对应的上传快捷指令是否已配置并运行过）`,
+            };
+        }
+        return { name: call.name, success: true, data: `${snapshot.text}${formatSnapshotAge(snapshot.updatedAt)}` };
+    } catch (err) {
+        return { name: call.name, success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+function normalizeDwellingActionName(name: string): string {
+    const raw = String(name || "").trim();
+    const names = DWELLING_ACTION_NAMES as readonly string[];
+    if (names.includes(raw)) return raw;
+    // 模型偶尔会写成「栖所·改房间描述」「改房间描述（客厅）」
+    const cleaned = raw
+        .replace(/^栖所[·\-\s:：/]*/, "")
+        .replace(/[（(].*$/, "")
+        .trim();
+    if (!cleaned) return raw;
+    const exact = names.find(item => item === cleaned);
+    if (exact) return exact;
+    return names.find(item => cleaned.includes(item) || (cleaned.length >= 2 && item.includes(cleaned))) ?? raw;
+}
+
+function isDwellingToolName(name: string): boolean {
+    const normalized = normalizeDwellingActionName(name);
+    return (DWELLING_ACTION_NAMES as readonly string[]).includes(normalized);
+}
+
+async function executeDwellingTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(DWELLING_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return {
+            name: call.name,
+            success: false,
+            error: "栖所能力没开",
+            userNotice: "栖所能力没开：设置 → 工具箱 → 内置 → 打开「栖所」",
+        };
+    }
+    const characterId = String(context?.characterId || "").trim();
+    if (!characterId) {
+        return {
+            name: call.name,
+            success: false,
+            error: "当前场景没有角色",
+            userNotice: "这里改不了栖所",
+        };
+    }
+    try {
+        const actionName = normalizeDwellingActionName(call.name);
+        const result = await runDwellingAction(actionName, call.args || {}, characterId);
+        return {
+            name: call.name,
+            success: result.ok,
+            data: result.ok ? result.message : undefined,
+            error: result.ok ? undefined : result.message,
+            userNotice: result.message,
+        };
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { name: call.name, success: false, error: message, userNotice: message };
+    }
 }
 
 function isNoteWallToolName(name: string): boolean {
@@ -794,7 +1145,9 @@ function isLocalDataToolName(name: string): boolean {
         || name === "读取资料文件"
         || name === "查看资料字段"
         || name === "搜索资料记录"
-        || name === "读取资料记录";
+        || name === "读取资料记录"
+        || name === "查看接口配置"
+        || name === "用配置调用接口";
 }
 
 function isToolboxManagementToolName(name: string): boolean {
@@ -888,6 +1241,10 @@ async function executeLocalDataTool(call: ToolCall): Promise<ToolResult> {
                 fields: stringArrayArg(call.args, "fields"),
                 select: stringArrayArg(call.args, "select"),
             });
+        } else if (call.name === "查看接口配置") {
+            data = describeApiConfigs();
+        } else if (call.name === "用配置调用接口") {
+            data = await callApiWithConfig(call.args);
         } else {
             data = await readLocalDataRecord({
                 path: requiredStringArg(call.args, "path"),
@@ -1803,13 +2160,14 @@ function parseCalendarDraft(args: Record<string, unknown>): CalendarDraftParseRe
     const startTime = normalizeTime(cleanToolString(args.startTime ?? args.start_time ?? args.start, 16));
     const endTime = normalizeTime(cleanToolString(args.endTime ?? args.end_time ?? args.end, 16));
     if (!startTime || !endTime || !isCalendarTimeRangeAllowed(startTime, endTime)) {
-        return { ok: false, error: "时间无效，需使用 HH:MM 且范围在 08:00-23:00", notice: "日程时间无效" };
+        return { ok: false, error: "时间无效，需使用 HH:MM 且开始时间早于结束时间", notice: "日程时间无效" };
     }
 
     const title = cleanToolString(args.title ?? args.task ?? args.content, 120);
     if (!title) return { ok: false, error: "缺少 title 参数", notice: "日程事项为空" };
 
     const location = cleanToolString(args.location ?? args.place, 80) || "无";
+    const emoji = sanitizeScheduleEmoji(cleanToolString(args.emoji ?? args.icon, 16));
     return {
         ok: true,
         item: {
@@ -1818,6 +2176,7 @@ function parseCalendarDraft(args: Record<string, unknown>): CalendarDraftParseRe
             endTime,
             location,
             title,
+            emoji,
             source: "generated",
         },
     };
@@ -1895,6 +2254,7 @@ function formatCalendarItemForTool(item: CalendarScheduleItem): Record<string, u
         endTime: item.endTime,
         location: item.location,
         title: item.title,
+        emoji: item.emoji || "",
         source: item.source,
     };
 }
@@ -1917,6 +2277,112 @@ function calendarToolFailure(name: string, error: string, userNotice: string): T
 function dispatchCalendarUpdated(): void {
     if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent("calendar-updated"));
+    }
+}
+
+// ── 角色电脑（角色自己的云端小电脑）───────────────
+
+function agentComputerMimeFor(path: string): string {
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    const map: Record<string, string> = {
+        png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+        mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4",
+        mp4: "video/mp4", webm: "video/webm",
+        txt: "text/plain", md: "text/markdown", json: "application/json", html: "text/html",
+    };
+    return map[ext] || "application/octet-stream";
+}
+
+async function executeAgentComputerTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const failed = (error: string, userNotice?: string): ToolResult => ({
+        name: call.name, success: false, error, continueConversation: false, persistToHistory: false, userNotice,
+    });
+    const capability = getInternalCapability(AGENT_COMPUTER_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") return failed("角色电脑能力未启用");
+    if (!isAgentComputerConfigured()) return failed("角色电脑尚未连接（设置 → 角色电脑）");
+    if (!isSupportedChatToolContext(context)) return failed("当前场景暂不支持角色电脑");
+
+    const workspace = characterWorkspace(context.characterId);
+    const args = call.args || {};
+    const op = String(args.op ?? "").trim();
+    const path = String(args.path ?? "").trim();
+    const baseName = path.split("/").pop() || path;
+
+    try {
+        if (op === "write") {
+            const content = String(args.content ?? "");
+            if (!path) return failed("缺少 path");
+            if (!content) return failed("缺少 content");
+            await agentComputerRequest("write", workspace, { path, content });
+            return {
+                name: call.name, success: true,
+                data: `已写入自己电脑：${path}（${content.length} 字符）`,
+                continueConversation: true, persistToHistory: false,
+                userNotice: `📂 在自己的电脑上写下了《${baseName}》`,
+            };
+        }
+        if (op === "read") {
+            if (!path) return failed("缺少 path");
+            const data = await agentComputerRequest<{ content: string; truncated: boolean }>("read", workspace, { path, maxChars: 20000 });
+            return {
+                name: call.name, success: true,
+                data: `${path} 的内容：\n${data.content}${data.truncated ? "\n…（已截断）" : ""}`,
+                continueConversation: true, persistToHistory: false,
+            };
+        }
+        if (op === "list") {
+            const data = await agentComputerRequest<{ entries: Array<{ name: string; dir: boolean }> }>("list", workspace, { path: path || "/" });
+            const listing = data.entries.length
+                ? data.entries.map(entry => `${entry.dir ? "[目录]" : "[文件]"} ${entry.name}`).join("\n")
+                : "（空目录）";
+            return {
+                name: call.name, success: true,
+                data: `${path || "/"} 下：\n${listing}`,
+                continueConversation: true, persistToHistory: false,
+            };
+        }
+        if (op === "send") {
+            if (!path) return failed("缺少 path");
+            const data = await agentComputerRequest<{ base64: string }>("read_base64", workspace, { path });
+            const mime = agentComputerMimeFor(path);
+            const bytes = Uint8Array.from(atob(data.base64), c => c.charCodeAt(0));
+            const type = inferMediaAttachmentType(path, baseName);
+            const url = await storeMediaBlob(new Blob([bytes], { type: mime }), mime, type);
+            return {
+                name: call.name, success: true,
+                data: `文件已发送：${baseName}`,
+                continueConversation: true, persistToHistory: false,
+                mediaAttachments: [{ type, url, title: baseName }],
+            };
+        }
+        if (op === "exec") {
+            const command = String(args.command ?? "").trim();
+            if (!command) return failed("缺少 command");
+            try {
+                const data = await agentComputerRequest<{ exitCode: number; stdout: string; stderr: string }>(
+                    "exec", workspace, { command });
+                const parts = [`$ ${command}`, `退出码：${data.exitCode}`];
+                if (data.stdout) parts.push(`stdout：\n${data.stdout}`);
+                if (data.stderr) parts.push(`stderr：\n${data.stderr}`);
+                if (!data.stdout && !data.stderr) parts.push("（无输出）");
+                return {
+                    name: call.name, success: true,
+                    data: parts.join("\n"),
+                    continueConversation: true, persistToHistory: false,
+                    userNotice: `💻 在自己的电脑上运行了一条命令`,
+                };
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                if (/shell 不可用|execution backend/i.test(message)) {
+                    return failed("这台电脑是基础模式（没有 shell），改用 write / read / list 完成吧");
+                }
+                throw err;
+            }
+        }
+        return failed("op 需为 write / read / list / send / exec 之一");
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return failed(`角色电脑操作失败：${message}`);
     }
 }
 
@@ -2536,6 +3002,81 @@ async function executeNoteWallCreateCommentTool(args: Record<string, unknown>, c
     };
 }
 
+/** 翻记忆：角色主动按关键词/日期翻自己的长期与核心记忆。 */
+async function executeMemorySearchTool(
+    args: Record<string, unknown>,
+    context?: ToolExecutionContext,
+): Promise<ToolResult> {
+    const characterId = String(context?.characterId || "").trim();
+    if (!characterId) {
+        return {
+            name: "翻记忆",
+            success: false,
+            error: "当前场景读不到记忆",
+            userNotice: "这里翻不到记忆",
+        };
+    }
+
+    const query = String(args.query ?? "").trim();
+    const since = String(args.since ?? "").trim();
+    const until = String(args.until ?? "").trim();
+    const rawLimit = Number(args.limit);
+    const limit = Math.max(1, Math.min(30, Number.isFinite(rawLimit) ? Math.round(rawLimit) : 10));
+
+    let entries: MemoryEntry[] = [];
+    try {
+        const [core, longTerm] = await Promise.all([
+            loadMemoryEntriesByType(characterId, "core"),
+            loadMemoryEntriesByType(characterId, "long_term"),
+        ]);
+        entries = [...(core || []), ...(longTerm || [])];
+    } catch {
+        entries = [];
+    }
+
+    const toTs = (value: string, endOfDay: boolean) => {
+        if (!value) return NaN;
+        const iso = value.length <= 10 ? `${value}T${endOfDay ? "23:59:59" : "00:00:00"}` : value;
+        return Date.parse(iso);
+    };
+    const sinceTs = toTs(since, false);
+    const untilTs = toTs(until, true);
+    const needle = query.toLowerCase();
+
+    const matched = entries.filter(entry => {
+        if (needle && !String(entry.content || "").toLowerCase().includes(needle)) return false;
+        const ts = Date.parse(entry.updatedAt || entry.createdAt);
+        if (Number.isFinite(sinceTs) && Number.isFinite(ts) && ts < sinceTs) return false;
+        if (Number.isFinite(untilTs) && Number.isFinite(ts) && ts > untilTs) return false;
+        return true;
+    }).sort((a, b) =>
+        Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt)
+    );
+
+    if (matched.length === 0) {
+        const reason = query ? `没翻到和「${query}」有关的记忆` : "这段时间里没有记忆";
+        return {
+            name: "翻记忆",
+            success: true,
+            data: reason,
+            userNotice: reason,
+        };
+    }
+
+    const picked = matched.slice(0, limit);
+    const lines = picked.map((entry, index) => {
+        const date = (entry.updatedAt || entry.createdAt || "").slice(0, 10);
+        const kind = entry.type === "core" ? "核心" : "长期";
+        return `${index + 1}. [${date} · ${kind}] ${entry.content}`;
+    });
+    const text = `翻到 ${picked.length} 条相关记忆：\n${lines.join("\n")}`;
+    return {
+        name: "翻记忆",
+        success: true,
+        data: text,
+        userNotice: `翻了 ${picked.length} 条记忆`,
+    };
+}
 async function executeMemoryWriteTool(
     args: Record<string, unknown>,
     capability: InternalCapabilityConfig,
@@ -2654,7 +3195,7 @@ async function executeTimedWakeTool(call: ToolCall, context?: ToolExecutionConte
 
     const delayMinutes = numberArg(call.args.delayMinutes ?? call.args.delay_minutes, 1, 10080, 15);
     const now = Date.now();
-    saveTimedWakeSchedule({
+    const schedule = {
         id: makeTimedWakeId(context.sessionId),
         sessionId: context.sessionId,
         characterId: context.characterId,
@@ -2662,7 +3203,10 @@ async function executeTimedWakeTool(call: ToolCall, context?: ToolExecutionConte
         fireAt: now + delayMinutes * 60 * 1000,
         delayMinutes,
         intent,
-    });
+    };
+    saveTimedWakeSchedule(schedule);
+    // 离线推送兜底：到点时 App 被杀也能由服务端接管生成（动态引入避免模块环）
+    void import("./push-bailout-client").then(m => m.armTimedWakeBailout(schedule)).catch(() => undefined);
 
     return {
         name: "稍后主动联系",
@@ -3303,6 +3847,7 @@ async function mcpRequest(
     isNotification?: boolean,
     useSse?: boolean,
     signal?: AbortSignal,
+    directFetch?: boolean,
 ): Promise<{ result?: unknown; error?: { code: number; message: string }; headers: Record<string, string> }> {
     throwIfAborted(signal);
     const headers: Record<string, string> = {
@@ -3322,15 +3867,25 @@ async function mcpRequest(
     // SSE transport: use SSE_REQUEST which handles the full SSE flow
     const proxyMethod = useSse ? "SSE_REQUEST" : "POST";
 
-    const res = await proxyFetch(serverUrl, {
-        method: proxyMethod,
-        headers,
-        body,
-        signal,
-    });
+    let res: { status: number; text: string; headers: Record<string, string> };
+    if (directFetch) {
+        if (useSse) {
+            return { error: { code: -1, message: "直连模式暂不支持 SSE 传输的 MCP。请改用 Streamable HTTP 地址（通常以 /mcp 结尾），或关闭该服务器的直连模式。" }, headers: {} };
+        }
+        res = await directMcpFetch(serverUrl, { headers, body, signal });
+    } else {
+        res = await proxyFetch(serverUrl, {
+            method: proxyMethod,
+            headers,
+            body,
+            signal,
+        });
+    }
 
     if (res.status === 401) {
-        return { error: { code: 401, message: res.headers["www-authenticate"] || "Unauthorized" }, headers: res.headers };
+        // 把响应体带回去：401 可能来自应用登录网关、隧道/反代或 MCP 服务器本身，
+        // 上层靠 body + WWW-Authenticate 头才能区分并给出正确指引。
+        return { error: { code: 401, message: res.text.slice(0, 300) || "Unauthorized" }, headers: res.headers };
     }
 
     if (res.status < 200 || res.status >= 300) {
@@ -3353,6 +3908,23 @@ async function mcpRequest(
 }
 
 // ── MCP Initialize Handshake ──────────────────
+
+/**
+ * 401 分流：同一个状态码可能来自三个完全不同的地方，指错路会让用户在
+ * 「OAuth 授权」按钮上打转（服务器不支持 OAuth 时那条路是死胡同）。
+ */
+function describeMcpUnauthorized(wwwAuthenticate: string | undefined, bodyText: string): string {
+    // 托管部署下 middleware 对 /api/tool-proxy 的登录拦截——和 MCP 服务器无关
+    if (bodyText.includes("请先登录")) {
+        return "鉴权失败（401）：应用登录已过期，请刷新页面重新登录后再试（与 MCP 服务器配置无关）。";
+    }
+    // 标准 MCP OAuth 服务器会带 WWW-Authenticate 头，此时点授权按钮才是正解
+    if (wwwAuthenticate) {
+        return "需要 OAuth 授权。请在设置中点击「授权」按钮。";
+    }
+    return "鉴权失败（401）：Token 可能无效或已过期。本地工具类 MCP 通常不支持 OAuth，"
+        + "请在设置中检查「访问 Token」是否为最新值（这类工具重启后 token 会变化），不必点击授权按钮。";
+}
 
 async function mcpInitialize(server: McpServerConfig, signal?: AbortSignal): Promise<{ success: boolean; error?: string }> {
     throwIfAborted(signal);
@@ -3379,11 +3951,11 @@ async function mcpInitialize(server: McpServerConfig, signal?: AbortSignal): Pro
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
         clientInfo: MCP_CLIENT_INFO,
-    }, authHeaders, false, useSse, signal);
+    }, authHeaders, false, useSse, signal, server.directFetch);
 
-    // Handle 401 — needs OAuth
+    // Handle 401 — 按来源分流：应用登录网关 / 真 OAuth 服务器 / Token 失效
     if (initRes.error?.code === 401) {
-        return { success: false, error: "需要 OAuth 授权。请在设置中点击「授权」按钮。" };
+        return { success: false, error: describeMcpUnauthorized(initRes.headers["www-authenticate"], initRes.error.message) };
     }
 
     if (initRes.error) {
@@ -3401,7 +3973,7 @@ async function mcpInitialize(server: McpServerConfig, signal?: AbortSignal): Pro
     await mcpRequest(requestUrl, "notifications/initialized", {}, {
         ...authHeaders,
         ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
-    }, true, useSse, signal);
+    }, true, useSse, signal, server.directFetch);
 
     return { success: true };
 }
@@ -3420,7 +3992,7 @@ async function ensureTokenFresh(server: McpServerConfig, signal?: AbortSignal): 
                 protocolVersion: MCP_PROTOCOL_VERSION,
                 capabilities: {},
                 clientInfo: MCP_CLIENT_INFO,
-            }, undefined, false, undefined, signal);
+            }, undefined, false, undefined, signal, server.directFetch);
             const resolved = await resolveMcpOAuthMetadata(server.url, probe.headers["www-authenticate"] || "", signal);
             tokenEndpoint = resolved.metadata.token_endpoint;
             server.oauthTokenEndpoint = tokenEndpoint;
@@ -3458,10 +4030,15 @@ async function ensureTokenFresh(server: McpServerConfig, signal?: AbortSignal): 
     }
 }
 
+/** 用户常把 "Bearer xxx" 整段粘进 Token 栏，发出去会变成 "Bearer Bearer xxx"——这里兜底剥掉前缀。 */
+function bearerAuthValue(accessToken: string): string {
+    return `Bearer ${accessToken.replace(/^bearer\s+/i, "")}`;
+}
+
 function buildMcpAuthHeaders(server: McpServerConfig): Record<string, string> {
     const headers: Record<string, string> = cleanHeaders(server.headers);
     if (server.accessToken) {
-        headers["Authorization"] = `Bearer ${server.accessToken}`;
+        headers["Authorization"] = bearerAuthValue(server.accessToken);
     }
     return headers;
 }
@@ -3469,7 +4046,7 @@ function buildMcpAuthHeaders(server: McpServerConfig): Record<string, string> {
 function getMcpSessionHeaders(server: McpServerConfig): Record<string, string> {
     const headers: Record<string, string> = cleanHeaders(server.headers);
     if (server.sessionId) headers["Mcp-Session-Id"] = server.sessionId;
-    if (server.accessToken) headers["Authorization"] = `Bearer ${server.accessToken}`;
+    if (server.accessToken) headers["Authorization"] = bearerAuthValue(server.accessToken);
     return headers;
 }
 
@@ -3608,11 +4185,12 @@ async function resolveMcpOAuthMetadata(
         }
     }
 
-    throw new Error("无法发现 OAuth 授权端点");
+    throw new Error("无法发现 OAuth 授权端点——该服务器可能不支持 OAuth。若已有 Token，直接填入「访问 Token」即可，无需授权。");
 }
 
 function persistMcpOAuthState(server: McpServerConfig): void {
-    const servers = loadMcpServers();
+    const ownerId = findMcpServerOwner(server.id);
+    const servers = loadMcpServers(ownerId);
     const idx = servers.findIndex(s => s.id === server.id);
     if (idx >= 0) {
         servers[idx] = {
@@ -3628,7 +4206,7 @@ function persistMcpOAuthState(server: McpServerConfig): void {
             oauthAuthorizationServer: server.oauthAuthorizationServer,
             oauthProtectedResourceMetadataUrl: server.oauthProtectedResourceMetadataUrl,
         };
-        saveMcpServers(servers);
+        saveMcpServers(servers, ownerId);
     }
 }
 
@@ -3719,7 +4297,8 @@ export async function completePendingMcpOAuthCallback(): Promise<{ completed: bo
         }
 
         const tokenData = JSON.parse(tokenRes.text);
-        const servers = loadMcpServers();
+        const ownerId = findMcpServerOwner(pending.serverId);
+        const servers = loadMcpServers(ownerId);
         const idx = servers.findIndex(s => s.id === pending.serverId);
         const now = Date.now();
         const baseServer: McpServerConfig = idx >= 0 ? servers[idx] : {
@@ -3755,7 +4334,7 @@ export async function completePendingMcpOAuthCallback(): Promise<{ completed: bo
         } else {
             servers.unshift(nextServer);
         }
-        saveMcpServers(servers);
+        saveMcpServers(servers, ownerId);
         clearMcpOAuthFlow();
         return { completed: true, success: true, serverName: nextServer.name };
     } catch (err) {
@@ -3780,7 +4359,7 @@ async function executeMcpTool(server: McpServerConfig, toolName: string, args: R
         const res = await mcpRequest(requestUrl, "tools/call", {
             name: toolName,
             arguments: args,
-        }, getMcpSessionHeaders(server), false, useSse, signal);
+        }, getMcpSessionHeaders(server), false, useSse, signal, server.directFetch);
 
         // Session expired — retry once
         if (res.error?.code === 401 || res.error?.code === 404) {
@@ -3794,7 +4373,7 @@ async function executeMcpTool(server: McpServerConfig, toolName: string, args: R
             const retry = await mcpRequest(server.url, "tools/call", {
                 name: toolName,
                 arguments: args,
-            }, getMcpSessionHeaders(server), false, useSse, signal);
+            }, getMcpSessionHeaders(server), false, useSse, signal, server.directFetch);
 
             if (retry.error) {
                 return { name: toolName, success: false, error: retry.error.message };
@@ -3862,7 +4441,7 @@ export async function discoverMcpTools(serverUrl: string, server?: McpServerConf
     const headers = server ? getMcpSessionHeaders(server) : { "MCP-Protocol-Version": MCP_PROTOCOL_VERSION };
 
     const useSse = isSseUrl(serverUrl);
-    const res = await mcpRequest(serverUrl, "tools/list", {}, headers, false, useSse);
+    const res = await mcpRequest(serverUrl, "tools/list", {}, headers, false, useSse, undefined, server?.directFetch);
 
     if (res.error) throw new Error(res.error.message);
 
@@ -4203,9 +4782,9 @@ function waitForAuthCallback(popup: Window, expectedState: string): Promise<stri
 export function formatToolResults(results: ToolResult[]): string {
     const items = results.map(r => {
         if (r.success && r.data) {
-            return `<action_result name="${r.name}">${r.data}</action_result>`;
+            return `<action_result name="${r.name || "(未知动作)"}">${r.data}</action_result>`;
         }
-        return `<action_result name="${r.name}" error="${r.error || "未知错误"}"></action_result>`;
+        return `<action_result name="${r.name || "(未知动作)"}" error="${r.error || "未知错误"}"></action_result>`;
     }).join("\n");
     return `以下是系统处理结果：\n${items}\n请基于以上结果，继续以角色身份回复用户。不要重复你之前已经说过的内容，不要再次执行相同的动作。`;
 }

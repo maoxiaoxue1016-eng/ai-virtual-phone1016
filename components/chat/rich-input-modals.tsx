@@ -2,7 +2,8 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { CallSttWarningDialog, hideCallSttWarningPermanently, isCallSttWarningHidden } from "./call-stt-warning-dialog";
-import { isAndroidBrowser } from "./voice-input-platform";
+import { createSTTSession, hasBrowserSpeechRecognition, type STTSession } from "@/lib/stt-service";
+import { isCallRecordingSupported, resolveCloudSttConfig, startCallRecording, transcribeAudioBlob, type ActiveCallRecording } from "@/lib/stt-cloud";
 
 // ── Photo Input Modal ─────────────────────────────
 
@@ -325,46 +326,91 @@ export function SystemInstructionModal({ onSend, onClose }: SystemInstructionMod
 
 interface VoiceRecordModalProps {
     characterId: string;
-    onSend: (text: string, audioDataUrl?: string) => void;
+    onSend: (text: string, audioDataUrl?: string, voiceDuration?: number) => void;
     onClose: () => void;
 }
 
 export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordModalProps) {
-    const androidTextInputOnlyRef = useRef(isAndroidBrowser());
-    const androidTextInputOnly = androidTextInputOnlyRef.current;
+    const voiceSupportedRef = useRef(isCallRecordingSupported());
+    const voiceUnsupported = !voiceSupportedRef.current;
+    const browserSttSupportedRef = useRef(hasBrowserSpeechRecognition());
+    const browserSttSupported = browserSttSupportedRef.current;
+    const [cloudSttConfig] = useState(() => resolveCloudSttConfig(characterId));
     const [state, setState] = useState<"idle" | "recording" | "processing" | "done">("idle");
-    const [inputMode, setInputMode] = useState<"voice" | "text">(() => androidTextInputOnly ? "text" : "voice");
+    const [inputMode, setInputMode] = useState<"voice" | "text">(() => voiceUnsupported ? "text" : "voice");
     const [interim, setInterim] = useState("");
     const [finalText, setFinalText] = useState("");
     const [manualText, setManualText] = useState("");
     const [audioDataUrl, setAudioDataUrl] = useState<string | null>(null);
+    const [voiceDuration, setVoiceDuration] = useState(0);
     const [showSttWarning, setShowSttWarning] = useState(false);
-    const sttRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
-    const recorderRef = useRef<MediaRecorder | null>(null);
-    const chunksRef = useRef<Blob[]>([]);
-    const streamRef = useRef<MediaStream | null>(null);
+    const sttRef = useRef<STTSession | null>(null);
+    const recordingRef = useRef<ActiveCallRecording | null>(null);
+    const startedAtRef = useRef(0);
+    const mountedRef = useRef(true);
     const gotFinalRef = useRef(false);
 
     const showSttCompatibilityWarning = useCallback(() => {
-        if (androidTextInputOnly) {
+        if (voiceUnsupported) {
             setInputMode("text");
             return;
         }
-        if (isCallSttWarningHidden()) {
-            setInputMode("text");
-            return;
-        }
+        if (isCallSttWarningHidden()) return;
         setShowSttWarning(true);
-    }, [androidTextInputOnly]);
+    }, [voiceUnsupported]);
 
     const handleNeverShowSttWarning = useCallback(() => {
         hideCallSttWarningPermanently();
         setShowSttWarning(false);
-        setInputMode("text");
     }, []);
 
+    const finalizeRecording = useCallback(async () => {
+        const recording = recordingRef.current;
+        recordingRef.current = null;
+        if (!recording) return;
+        const duration = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000));
+        setVoiceDuration(duration);
+        const blob = await recording.stop();
+        if (!mountedRef.current) return;
+        if (!blob || blob.size === 0) {
+            setState("done");
+            setInterim("没有录到声音，可以重新录");
+            return;
+        }
+        const dataUrl = await new Promise<string | null>(resolve => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+        });
+        if (!mountedRef.current) return;
+        if (dataUrl) setAudioDataUrl(dataUrl);
+        if (!gotFinalRef.current && cloudSttConfig) {
+            setState("processing");
+            setInterim("识别中...");
+            try {
+                const text = await transcribeAudioBlob(blob, cloudSttConfig);
+                if (!mountedRef.current) return;
+                if (text.trim()) {
+                    gotFinalRef.current = true;
+                    setFinalText(text.trim());
+                    setInterim("");
+                } else {
+                    setInterim("没有识别到内容，录音仍可发送");
+                }
+            } catch {
+                if (!mountedRef.current) return;
+                setInterim("云端识别失败，录音仍可发送");
+            }
+            if (mountedRef.current) setState("done");
+        } else {
+            if (!gotFinalRef.current) setInterim("录音完成（未转文字，可直接发送）");
+            setState("done");
+        }
+    }, [cloudSttConfig]);
+
     const startRecording = useCallback(async () => {
-        if (androidTextInputOnly) {
+        if (voiceUnsupported) {
             setInputMode("text");
             return;
         }
@@ -372,82 +418,80 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
         setInterim("");
         setFinalText("");
         setAudioDataUrl(null);
-        chunksRef.current = [];
+        setVoiceDuration(0);
         gotFinalRef.current = false;
 
-        // Start STT (browser Web Speech API) before opening the mic. Unsupported
-        // Android browsers should show the fallback prompt without flashing recording UI.
-        const { createSTTSession } = await import("@/lib/stt-service");
-        const stt = createSTTSession({
-            onInterim: (t) => setInterim(t),
-            onFinal: (t) => { gotFinalRef.current = true; setFinalText(t); setState("done"); recorderRef.current?.stop(); },
-            onError: (e) => { setInterim(e); setState("idle"); recorderRef.current?.stop(); showSttCompatibilityWarning(); },
-            onEnd: () => { if (!gotFinalRef.current) { setState("idle"); recorderRef.current?.stop(); } },
-            onNoSpeech: () => { setInterim("未检测到语音"); setState("idle"); recorderRef.current?.stop(); showSttCompatibilityWarning(); },
-        }, "zh-CN");
-
-        if (!stt.isSupported) {
-            showSttCompatibilityWarning();
-            return;
-        }
-
-        if (!navigator.mediaDevices?.getUserMedia) {
-            setInterim("无法访问麦克风");
-            showSttCompatibilityWarning();
-            return;
-        }
-
-        let stream: MediaStream | null = null;
+        let recording: ActiveCallRecording | null = null;
         try {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        } catch {
-            setInterim("无法访问麦克风");
+            recording = await startCallRecording();
+        } catch (e) {
+            setInterim(e instanceof Error && e.message ? e.message : "无法访问麦克风");
             showSttCompatibilityWarning();
             return;
         }
-        streamRef.current = stream;
+        recordingRef.current = recording;
 
-        // Start recorder
-        const recorder = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm" });
-        recorderRef.current = recorder;
-        recorder.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
-        recorder.onstop = () => {
-            stream!.getTracks().forEach(t => t.stop());
-            if (chunksRef.current.length > 0) {
-                const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-                const reader = new FileReader();
-                reader.onload = () => setAudioDataUrl(reader.result as string);
-                reader.readAsDataURL(blob);
-            }
-        };
-        recorder.start();
+        let stt: STTSession | null = null;
+        if (browserSttSupported) {
+            stt = createSTTSession({
+                onInterim: (t) => setInterim(t),
+                onFinal: (t) => {
+                    gotFinalRef.current = true;
+                    setFinalText(t);
+                    setInterim("");
+                    void finalizeRecording();
+                },
+                onError: (e) => {
+                    setInterim(e);
+                    setState("processing");
+                    void finalizeRecording();
+                    showSttCompatibilityWarning();
+                },
+                onNoSpeech: () => {
+                    setInterim("未检测到语音");
+                    void finalizeRecording();
+                    showSttCompatibilityWarning();
+                },
+                onEnd: () => {
+                    if (!gotFinalRef.current) void finalizeRecording();
+                },
+            }, "zh-CN");
+            if (!stt.isSupported) stt = null;
+        }
 
+        startedAtRef.current = Date.now();
         sttRef.current = stt;
         setState("recording");
-        setInterim("🎙️ 正在听...");
-        stt.start();
-    }, [androidTextInputOnly, characterId, showSttCompatibilityWarning]);
+        setInterim(stt ? "🎙️ 正在听..." : "正在录音，说完点停止");
+        stt?.start();
+    }, [browserSttSupported, finalizeRecording, showSttCompatibilityWarning, voiceUnsupported]);
 
     const stopRecording = () => {
         sttRef.current?.stop();
-        recorderRef.current?.stop();
         setState("processing");
-        setInterim("识别中...");
+        setInterim(cloudSttConfig ? "识别中..." : "正在保存录音...");
+        void finalizeRecording();
     };
 
-    useEffect(() => () => { sttRef.current?.abort(); recorderRef.current?.stop(); streamRef.current?.getTracks().forEach(t => t.stop()); }, []);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            sttRef.current?.abort();
+            recordingRef.current?.cancel();
+            recordingRef.current = null;
+        };
+    }, []);
 
     const switchInputMode = () => {
-        if (androidTextInputOnly) {
+        if (voiceUnsupported) {
             setInputMode("text");
             return;
         }
         if (inputMode === "voice") {
             sttRef.current?.abort();
-            if (recorderRef.current && recorderRef.current.state !== "inactive") {
-                recorderRef.current.stop();
-            }
-            streamRef.current?.getTracks().forEach(t => t.stop());
+            recordingRef.current?.cancel();
+            recordingRef.current = null;
             setState("idle");
             setInterim("");
             setInputMode("text");
@@ -456,12 +500,12 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
         }
     };
 
-    const canSend = inputMode === "text" ? !!manualText.trim() : state === "done" && !!finalText.trim();
+    const canSend = inputMode === "text" ? !!manualText.trim() : state === "done" && (!!finalText.trim() || !!audioDataUrl);
 
     return (
         <div className="modal-overlay" onClick={onClose}>
             <div onClick={e => e.stopPropagation()} className="modal-dialog relative">
-                {!androidTextInputOnly && (
+                {!voiceUnsupported && (
                     <button
                         type="button"
                         className="voice-input-mode-toggle"
@@ -506,7 +550,7 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
                         </div>
                     )}
                     {state === "done" && (
-                        <div className="ts-14 text-[var(--c-text)] text-center px-4 leading-relaxed">{finalText}</div>
+                        <div className="ts-14 text-[var(--c-text)] text-center px-4 leading-relaxed">{finalText.trim() || "录音完成（未转文字）"}</div>
                     )}
                     {(state === "recording" || state === "processing") && (
                         <span className="ts-13 text-[var(--c-icon)]">{interim || "点击停止录音"}</span>
@@ -518,16 +562,16 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
                         onClick={() => {
                             if (!canSend) return;
                             if (inputMode === "text") onSend(manualText.trim());
-                            else onSend(finalText.trim(), audioDataUrl || undefined);
+                            else onSend(finalText.trim() || "语音消息", audioDataUrl || undefined, voiceDuration || undefined);
                         }}
                         disabled={!canSend}
                         className="ui-btn ui-btn-success flex-1"
                     >发送</button>
                 </div>
-                {!androidTextInputOnly && showSttWarning && (
+                {!voiceUnsupported && showSttWarning && (
                     <CallSttWarningDialog
                         title="语音消息提示"
-                        message="当前浏览器可能不支持语音识别、系统麦克风权限未开启，或麦克风没有输入。你可以点击右上角 Aa，改用文字输入来发送语音条内容。"
+                        message="语音转文字暂时不可用（可能是没有配置识别接口或系统麦克风权限未开启）。录音仍然可以发送；点右上角 Aa 也可以改用文字。"
                         onClose={() => setShowSttWarning(false)}
                         onNeverShow={handleNeverShowSttWarning}
                     />

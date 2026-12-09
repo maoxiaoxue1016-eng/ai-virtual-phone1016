@@ -1,0 +1,26 @@
+diff --git a/lib/chat-engine.ts b/lib/chat-engine.ts
+index 53aa54c..80deb6c 100644
+--- a/lib/chat-engine.ts
++++ b/lib/chat-engine.ts
+@@ -3,6 +3,7 @@
+ import { createSseJsonParser } from "./sse-json";
+ import { maybeAppendShortcutCapability } from "./offline-shortcut-capability";
+ import { loadCharacters } from "./character-storage";
++import { tryGenerateOpChatCompletion } from "./op-bridge-chat";
+ import { buildScreenEffectPromptHint } from "./chat-screen-effects";
+ import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
+ import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
+@@ -2528,6 +2529,13 @@ export async function generateChatCompletion(
+     options?: ChatPromptBuildOptions & { signal?: AbortSignal },
+     callbacks?: ChatCompletionCallbacks,
+ ): Promise<ChatCompletionResult> {
++    // ── OP 后端模式（外挂层）：聊天转发给 OP/星潮，由它生成回复 ──
++    if (!session.isGroup && (options?.appId ?? "chat") === "chat") {
++        const opResult = await tryGenerateOpChatCompletion(session, history, options, callbacks).catch((err) => {
++            throw new ChatEngineError(err instanceof Error ? err.message : String(err));
++        });
++        if (opResult) return opResult;
++    }
+     // 发送兜底（离线推送）：生成期间在服务端挂一张带心跳租约的保险单，
+     // 本地完成即撤销；App 被杀则心跳停跳，服务端接管生成并推送。
+     const bailoutRef: ReplyBailoutRef = {

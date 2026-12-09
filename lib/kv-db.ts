@@ -17,6 +17,8 @@ const kvDb = new KvDatabase();
 // ── In-memory cache ──
 const _cache = new Map<string, string>();
 let _hydrated = false;
+let _hydratePromise: Promise<void> | null = null;
+let _hydrateError: unknown = null;
 
 // ── Migration registry ──
 const _fixedKeys: string[] = [];
@@ -109,9 +111,14 @@ function isAbortLikeError(err: unknown): boolean {
 }
 
 // ── Hydration (call once at app startup) ──
-export async function hydrateKvDb(): Promise<void> {
-    if (_hydrated || typeof window === "undefined") return;
-    try {
+// 语义与 chat-storage 对齐：成功才置 _hydrated，失败清掉在途 promise 允许下次重试。
+// 此前失败也置 _hydrated=true：IndexedDB 一次临时读不出来，缓存就是空的，kvGet
+// 全部返回 null，「读取失败」和「本来就没有」无法区分——下一次任何整包
+// 读改写（如线下记录追加）都会拿空数据把 IndexedDB 里的真实历史覆盖掉。
+export function hydrateKvDb(): Promise<void> {
+    if (_hydrated || typeof window === "undefined") return Promise.resolve();
+    if (_hydratePromise) return _hydratePromise;
+    _hydratePromise = (async () => {
         // Load existing IDB data into cache
         const all = await kvDb.entries.toArray();
         for (const { key, value } of all) {
@@ -148,14 +155,50 @@ export async function hydrateKvDb(): Promise<void> {
         }
 
         if (batch.length > 0) await kvDb.entries.bulkPut(batch);
+        // 水合前写进来的键（例如默认值兜底）只落在内存缓存里，这里补写进 IDB，
+        // 否则下次启动这些键就丢了。
+        const persistedKeys = new Set(all.map(item => item.key));
+        for (const item of batch) persistedKeys.add(item.key);
+        const pendingWrites = [..._cache.entries()]
+            .filter(([key]) => !persistedKeys.has(key))
+            .map(([key, value]) => ({ key, value }));
+        if (pendingWrites.length > 0) await kvDb.entries.bulkPut(pendingWrites);
         for (const k of removeKeys) localStorage.removeItem(k);
-    } catch (err) {
-        console.warn("[KvDB] hydration error:", err);
-    }
-    _hydrated = true;
+    })().then(() => {
+        _hydrated = true;
+        _hydrateError = null;
+        _hydratePromise = null;
+    }).catch(err => {
+        // 不向上抛：既有调用方大多不接 catch。失败状态通过 isKvHydrated() /
+        // getKvHydrationError() 暴露，入口（MainApp）负责拦住用户并提供重试。
+        console.warn("[KvDB] hydration failed, will retry on next call:", err);
+        _hydrateError = err;
+        _hydratePromise = null;
+    });
+    return _hydratePromise;
+}
+
+/** 最近一次水合失败的错误（成功后清空）。配合 isKvHydrated() 判断失败态。 */
+export function getKvHydrationError(): unknown {
+    return _hydrateError;
 }
 
 // ── Synchronous read (IndexedDB-backed in-memory cache only) ──
+/** kv 是否已从 IndexedDB 水合完成。孤儿素材清理等「以 kv 内容为安全依据」的
+ *  流程必须先确认此状态：未水合时 kvEntries() 是空的，扫不到引用会导致误删。 */
+export function isKvHydrated(): boolean {
+    return _hydrated;
+}
+
+function notifyKvUpdated(key: string): void {
+    if (typeof window === "undefined") return;
+    try {
+        window.dispatchEvent(new CustomEvent("kv-entry-updated", { detail: { key } }));
+    } catch {
+        // 事件只是给快照节流用，失败不影响写入
+    }
+}
+
 export function kvGet(key: string): string | null {
     const cached = _cache.get(key);
     if (cached !== undefined) return cached;
@@ -165,6 +208,13 @@ export function kvGet(key: string): string | null {
 // ── Write: update cache + fire-and-forget to IDB ──
 export function kvSet(key: string, value: string): void {
     _cache.set(key, value);
+    notifyKvUpdated(key);
+    // 水合完成前绝不能写 IDB：此时缓存里只有本次启动写进来的东西（多半是默认值），
+    // 写进去会把上一次会话的真实数据覆盖掉。先落 localStorage 兜底，水合后再落库。
+    if (!_hydrated) {
+        if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
+        return;
+    }
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
     kvDb.entries.put({ key, value }).then(() => {
         if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
@@ -178,6 +228,11 @@ export function kvSet(key: string, value: string): void {
 
 export async function kvSetAsync(key: string, value: string): Promise<void> {
     _cache.set(key, value);
+    notifyKvUpdated(key);
+    if (!_hydrated) {
+        if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
+        return;
+    }
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
     try {
         await kvDb.entries.put({ key, value });
@@ -194,7 +249,10 @@ export async function kvSetAsync(key: string, value: string): Promise<void> {
 // ── Delete ──
 export function kvRemove(key: string): void {
     _cache.delete(key);
+    notifyKvUpdated(key);
     if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
+    // 同上：水合前不碰 IDB，避免把真实数据删掉。
+    if (!_hydrated) return;
     kvDb.entries.delete(key).catch(err =>
         console.warn("[KvDB] delete failed:", key, err));
 }

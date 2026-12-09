@@ -1,9 +1,10 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import type { MomentPost, MomentComment } from "@/lib/moments-types";
 import { BilingualTextBlock, MediaImageWithPreview } from "@/components/chat/message-bubble";
+import { MediaPreviewOverlay } from "@/components/chat/media-preview-overlay";
 import {
     loadMomentComments,
     toggleMomentLike,
@@ -18,7 +19,9 @@ import { buildTwoLevelMomentThreads } from "@/lib/moments-comment-threading";
 import { getChatImageFromIndexedDB } from "@/lib/chat-asset-storage";
 import { splitBilingualText } from "@/lib/bilingual-text";
 import { retryMomentGeneratedPhoto } from "@/lib/generated-image-retry";
-import { RefreshCw, Trash2, MoreHorizontal, MapPin, Heart, MessageCircle, Pencil } from "lucide-react";
+import { hasCharacterReferenceImage } from "@/lib/image-generation-service";
+import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
+import { Trash2, MoreHorizontal, MapPin, Heart, MessageCircle, Pencil } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui";
 
 type Props = {
@@ -40,8 +43,16 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const [showPhotoPromptEditor, setShowPhotoPromptEditor] = useState(false);
     const [photoPromptDraft, setPhotoPromptDraft] = useState("");
     const [photoRegenerating, setPhotoRegenerating] = useState(false);
+    const characterId = post.authorType === "character" ? post.authorId : undefined;
+    const [hasRef, setHasRef] = useState(() => hasCharacterReferenceImage(characterId));
+    const [photoUseReferenceDraft, setPhotoUseReferenceDraft] = useState(post.photoUseReferenceImage === true);
+    const [showFallbackPreview, setShowFallbackPreview] = useState(false);
+    // photoRetryError 只用于提示词弹窗内的即时校验；生成失败改用一次性弹窗，不再挂红字
     const [photoRetryError, setPhotoRetryError] = useState("");
+    const [photoFailureNotice, setPhotoFailureNotice] = useState("");
     const [showPostActions, setShowPostActions] = useState(false);
+    const postActionsRef = useRef<HTMLDivElement>(null);
+    const postActionsBtnRef = useRef<HTMLButtonElement>(null);
     const [editingPostOpen, setEditingPostOpen] = useState(false);
     const [postContentDraft, setPostContentDraft] = useState("");
     const [postPhotoDescDraft, setPostPhotoDescDraft] = useState("");
@@ -55,22 +66,34 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const [resolvedPhotoUrl, setResolvedPhotoUrl] = useState<string | null>(null);
     useEffect(() => {
         let cancelled = false;
-        setResolvedPhotoUrl(null);
 
-        if (post.photoUrl?.startsWith("asset://")) {
+        if (!post.photoUrl) {
+            setResolvedPhotoUrl(null);
+            return;
+        }
+
+        if (post.photoUrl.startsWith("asset://")) {
             const assetId = post.photoUrl.slice(8);
             getChatImageFromIndexedDB(assetId).then(url => {
                 if (cancelled) return;
                 setResolvedPhotoUrl(url || null);
             });
         } else {
-            setResolvedPhotoUrl(post.photoUrl || null);
+            setResolvedPhotoUrl(post.photoUrl);
         }
 
         return () => {
             cancelled = true;
         };
     }, [post.photoUrl]);
+
+    // 如果落库状态为 pending 但实际并没有任何异步任务在跑（比如被刷新/大退杀掉了），
+    // 且帖子本身已有正常 photoUrl，将残留的 pending 复位，防止变成僵尸任务。
+    useEffect(() => {
+        if (post.photoUrl && post.photoGenerationStatus === "pending" && !photoRegenerating) {
+            updateMomentPost(post.id, { photoGenerationStatus: "generated" });
+        }
+    }, [post.id, post.photoUrl, post.photoGenerationStatus, photoRegenerating]);
 
     const chars = loadCharacters();
     // 角色帖子下，用户名用该角色绑定的用户人设；用户自己的帖子用默认人设
@@ -203,6 +226,22 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
         dispatchMomentsUpdated();
     };
 
+    // 点击菜单外部收起「更多操作」。这里不能用 portal 到 body 的透明遮罩层：
+    // 手机壳 .phone-shell 是 isolate 层叠上下文，菜单被关在里面，body 上的遮罩
+    // 会盖住菜单，点击只会落在遮罩上（菜单收起、按钮不触发）。
+    useEffect(() => {
+        if (!showPostActions) return;
+        const handlePointerDown = (event: PointerEvent) => {
+            const target = event.target as Node | null;
+            if (!target) return;
+            if (postActionsRef.current?.contains(target)) return;
+            if (postActionsBtnRef.current?.contains(target)) return;
+            setShowPostActions(false);
+        };
+        document.addEventListener("pointerdown", handlePointerDown, true);
+        return () => document.removeEventListener("pointerdown", handlePointerDown, true);
+    }, [showPostActions]);
+
     // Refresh comments when moments update
     useEffect(() => {
         const handler = () => setComments(loadMomentComments(post.id));
@@ -219,31 +258,49 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
     const canRetryPhoto = Boolean(fallbackPhotoDescription);
     const canRegeneratePhoto = Boolean(resolvedPhotoUrl)
         && Boolean(post.photoUrl)
-        && Boolean(post.photoDescription?.trim())
-        && (post.photoGenerationStatus === "generated" || Boolean(post.photoGenerationPrompt));
+        && Boolean(post.photoDescription?.trim());
     const openPhotoPromptEditor = useCallback(() => {
+        const latestHasRef = hasCharacterReferenceImage(characterId);
+        setHasRef(latestHasRef);
         setPhotoPromptDraft(post.photoDescription?.trim() || "");
+        setPhotoUseReferenceDraft(latestHasRef && post.photoUseReferenceImage === true);
         setPhotoRetryError("");
         setShowPhotoPromptEditor(true);
-    }, [post.photoDescription]);
+    }, [characterId, post.photoDescription, post.photoUseReferenceImage]);
     const handleRegeneratePhotoWithPrompt = useCallback(() => {
         const nextDescription = photoPromptDraft.trim();
         if (!nextDescription) {
             setPhotoRetryError("提示词不能为空");
             return;
         }
+        const latestHasRef = hasCharacterReferenceImage(characterId);
         setShowPhotoPromptEditor(false);
         setPhotoRegenerating(true);
         setPhotoRetryError("");
-        retryMomentGeneratedPhoto(post, nextDescription)
-            .then(() => onUpdate())
+        retryMomentGeneratedPhoto(post, nextDescription, latestHasRef ? photoUseReferenceDraft : undefined)
+            .then(async (updated) => {
+                if (updated?.photoUrl?.startsWith("asset://")) {
+                    const assetId = updated.photoUrl.slice(8);
+                    try {
+                        const url = await getChatImageFromIndexedDB(assetId);
+                        if (url) {
+                            const img = new Image();
+                            img.src = url;
+                            if ("decode" in img) await img.decode().catch(() => {});
+                        }
+                    } catch {
+                        // ignore predecode error
+                    }
+                }
+                onUpdate();
+            })
             .catch(error => {
-                setPhotoRetryError(error instanceof Error ? error.message : String(error));
+                setPhotoFailureNotice(error instanceof Error ? error.message : String(error));
             })
             .finally(() => {
                 setPhotoRegenerating(false);
             });
-    }, [onUpdate, photoPromptDraft, post]);
+    }, [characterId, onUpdate, photoPromptDraft, photoUseReferenceDraft, post]);
 
     return (
         <div data-moment-post-id={post.id} className="feed-post relative border-b-[2.5px] border-[var(--c-card-border)] pb-5 mb-5 w-full bg-transparent px-4 pt-2">
@@ -262,6 +319,7 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                     <span className="feed-post-author-name ts-16 font-medium text-[var(--c-text-title)]">{authorName}</span>
                 </div>
                 <button
+                    ref={postActionsBtnRef}
                     className="feed-post-more-btn p-1 text-[var(--c-icon)] opacity-70"
                     type="button"
                     aria-label="更多操作"
@@ -273,12 +331,8 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                 >
                     <MoreHorizontal size={18} strokeWidth={1.75} />
                 </button>
-                {showPostActions && typeof document !== "undefined" && createPortal(
-                    <div className="fixed inset-0 z-[11]" onClick={() => setShowPostActions(false)} />,
-                    document.body,
-                )}
                 {showPostActions && (
-                    <div className="feed-post-action-menu" onClick={event => event.stopPropagation()}>
+                    <div ref={postActionsRef} className="feed-post-action-menu" onClick={event => event.stopPropagation()}>
                         <button type="button" onClick={openPostEditor}>
                             <Pencil size={14} strokeWidth={1.75} />
                             <span>编辑动态</span>
@@ -317,8 +371,11 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                 </div>
             )}
 
-            {/* Photo area */}
-            <div className="feed-post-media mb-5 w-full flex flex-col gap-2">
+            {/* Photo area —— 四块内容全无时整个容器不渲染：空壳会照样吃掉自己的下边距
+                （flex 容器不会自塌陷），无配图的帖子正文和时间行之间就凭空多出一截，看着像空了一行。
+                间距用 mb-3 与卡片其余部分（头像行/正文/位置）对齐，media 原本的 mb-5 是全卡唯一的孤例。 */}
+            {(resolvedPhotoUrl || fallbackPhotoDescription) && (
+            <div className="feed-post-media mb-3 w-full flex flex-col gap-2">
                 {resolvedPhotoUrl && (
                     <MediaImageWithPreview
                         url={resolvedPhotoUrl}
@@ -327,56 +384,39 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                         onError={() => {
                             setResolvedPhotoUrl(null);
                         }}
-                        sideAction={canRegeneratePhoto ? (
-                            <button
-                                type="button"
-                                className="feed-post-photo-retry-btn"
-                                disabled={photoRegenerating}
-                                aria-label="重新生成朋友圈图片"
-                                onClick={e => {
-                                    e.stopPropagation();
-                                    openPhotoPromptEditor();
-                                }}
-                            >
-                                <RefreshCw size={14} className={photoRegenerating ? "is-spinning" : undefined} />
-                            </button>
-                        ) : undefined}
+                        onRegenerate={canRegeneratePhoto ? openPhotoPromptEditor : undefined}
+                        regenerating={photoRegenerating}
                     />
+                )}
+                {resolvedPhotoUrl && photoRegenerating && (
+                    <div className="ts-12 text-[var(--c-icon)] opacity-80">图片重新生成中…</div>
                 )}
                 {fallbackPhotoDescription && (
                     <div className="feed-post-photo-retry-stack">
                         <div className="feed-post-photo-retry-row">
                             <div
-                                className="feed-post-photo-description ts-13 italic leading-[1.8] opacity-80 text-[var(--c-text)] px-4 py-3 inline-block max-w-full"
-                                style={{ background: "color-mix(in srgb, var(--c-text) 10%, transparent)", borderRadius: 0 }}
+                                className="feed-post-photo-description ts-13 italic leading-[1.8] opacity-80 text-[var(--c-text)] px-4 py-3 block w-full"
+                                style={{ background: "color-mix(in srgb, var(--c-text) 10%, transparent)", borderRadius: 0, cursor: canRetryPhoto ? "pointer" : undefined }}
+                                onClick={canRetryPhoto ? (e => { e.stopPropagation(); setShowFallbackPreview(true); }) : undefined}
                             >
                                 <MomentInlineBilingualText text={fallbackPhotoDescription} defaultExpanded={defaultTranslationExpanded} />
-                                {canRetryPhoto && (
-                                    <button
-                                        type="button"
-                                        className="feed-post-photo-retry-btn feed-post-photo-inline-retry-btn"
-                                        disabled={photoRegenerating}
-                                        aria-label="重新生成朋友圈图片"
-                                        onClick={e => {
-                                            e.stopPropagation();
-                                            openPhotoPromptEditor();
-                                        }}
-                                    >
-                                        <RefreshCw size={14} className={photoRegenerating ? "is-spinning" : undefined} />
-                                    </button>
-                                )}
                             </div>
                         </div>
                         {post.photoGenerationStatus === "pending" && (
                             <div className="ts-12 text-[var(--c-icon)] opacity-80">图片生成中…</div>
                         )}
-                        {post.photoGenerationStatus === "failed" && post.photoGenerationError && !photoRetryError && (
-                            <div className="feed-post-photo-retry-error">生成失败：{post.photoGenerationError}</div>
-                        )}
                     </div>
                 )}
-                {photoRetryError && <div className="feed-post-photo-retry-error">生成失败：{photoRetryError}</div>}
             </div>
+            )}
+            {showFallbackPreview && fallbackPhotoDescription && (
+                <MediaPreviewOverlay
+                    description={fallbackPhotoDescription}
+                    onRegenerate={canRetryPhoto ? () => { setShowFallbackPreview(false); openPhotoPromptEditor(); } : undefined}
+                    regenerating={photoRegenerating}
+                    onClose={() => setShowFallbackPreview(false)}
+                />
+            )}
             {showPhotoPromptEditor && typeof document !== "undefined" && createPortal(
                 <div className="modal-overlay" data-ui="modal" onClick={() => setShowPhotoPromptEditor(false)}>
                     <div className="modal-dialog feed-post-photo-prompt-dialog" data-ui="modal-dialog" onClick={e => e.stopPropagation()}>
@@ -391,7 +431,20 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                                 placeholder="输入图片提示词"
                                 disabled={photoRegenerating}
                             />
-                            {photoRetryError && <div className="feed-post-photo-retry-error">生成失败：{photoRetryError}</div>}
+                            {hasRef ? (
+                                <label className="chat-generated-image-prompt-check">
+                                    <input
+                                        type="checkbox"
+                                        checked={photoUseReferenceDraft}
+                                        disabled={photoRegenerating}
+                                        onChange={e => setPhotoUseReferenceDraft(e.target.checked)}
+                                    />
+                                    <span>使用角色参考图（角色出镜）</span>
+                                </label>
+                            ) : (
+                                <div className="chat-generated-image-prompt-empty-hint">该角色未配置参考图</div>
+                            )}
+                            {photoRetryError && <div className="feed-post-photo-retry-error">{photoRetryError}</div>}
                         </div>
                         <div className="modal-footer" data-ui="modal-footer">
                             <button className="ui-btn ui-btn-ghost" onClick={() => setShowPhotoPromptEditor(false)}>取消</button>
@@ -406,6 +459,13 @@ export function MomentPostCard({ post, onUpdate, onRequestDelete, onOpenCommentC
                     </div>
                 </div>,
                 document.body,
+            )}
+
+            {photoFailureNotice && (
+                <GeneratedImageErrorDialog
+                    message={photoFailureNotice}
+                    onClose={() => setPhotoFailureNotice("")}
+                />
             )}
 
             {editingPostOpen && typeof document !== "undefined" && createPortal(

@@ -1,7 +1,9 @@
 // lib/chat-storage.ts
 
 import {
+    chatDb,
     initChatDb,
+    dbLoadSessionMessages,
     dbPutMessage, dbDeleteMessage, dbDeleteMessagesBySession, dbDeleteMessagesByIds,
     dbPutMessages, dbPutSessions, dbPutContacts, dbDeleteSession,
     dbReplaceContacts, dbReplaceSessions,
@@ -17,6 +19,12 @@ export const DEFAULT_VISION_IMAGE_PROMPT_LIMIT = 1;
 export const MAX_VISION_IMAGE_PROMPT_LIMIT = 20;
 export const CHAT_INITIAL_VISIBLE_MESSAGE_COUNT = 50;
 export const CHAT_LOAD_MORE_MESSAGE_COUNT = 30;
+/**
+ * 每个会话首次只把最近这么多条读进内存。旧的聊天不会被删，仍完整保存在
+ * IndexedDB 里；聊天室里滑到最上面可以手动「载入全部历史」。
+ * 6 万多条全塞进内存是手机端聊天页卡死、甚至被系统杀页的主因。
+ */
+export const CHAT_MESSAGE_WINDOW_PER_SESSION = 1200;
 
 export function normalizeVisionImagePromptLimit(value: unknown): number {
     if (value === undefined || value === null || value === "") return DEFAULT_VISION_IMAGE_PROMPT_LIMIT;
@@ -56,6 +64,15 @@ export type ChatSession = {
     offlineBilingualTranslationPrompt?: string;
     nativeExpandedToolSourceIds?: string[];
     visionImagePromptLimit?: number;
+    /** 流式生成（线上）：开启后该会话的线上 AI 回复边生成边显示（默认关，保持原整段请求行为） */
+    streamOnline?: boolean;
+    /** 流式生成（线下）：开启后该会话的线下 AI 回复边生成边显示（默认关，保持原整段请求行为） */
+    streamOffline?: boolean;
+    /**
+     * 线下摘要自动补提：模型没写 <summary> 时再发一次小请求让它补。默认开；
+     * 关掉就只调一次 API，那一轮没摘要（不进短期记忆的事件流）。按次计费的接口想省一半调用时关它。
+     */
+    offlineSummaryRetry?: boolean;
     // Group chat fields
     isGroup?: boolean;
     groupName?: string;
@@ -69,7 +86,7 @@ export type ChatSession = {
     isSpectator?: boolean; // 围观群：用户不在群内，只能生成/线下
 };
 
-export type ChatMessageStatus = "sending" | "sent" | "read" | "failed";
+export type ChatMessageStatus = "sending" | "sent" | "delivered" | "read" | "replied" | "failed";
 export type ChatMessageRole = "user" | "assistant" | "system" | "tool";
 
 export type StateValue = { name: string; value: number };
@@ -82,6 +99,11 @@ export type ChatMessage = {
     role: ChatMessageRole;
     content: string;
     status: ChatMessageStatus;
+    deliveredAt?: string; // 角色手机收到（送达）时间
+    readAt?: string;      // 角色已读时间
+    repliedAt?: string;   // 角色回复时间
+    readByUser?: boolean; // 用户是否已读该消息（角色可感知）
+    userReadAt?: string;  // 用户已读时间
     createdAt: string; // ISO date
     order?: number; // Stable per-session display order
     responseBatchId?: string; // Assistant raw-response batch id
@@ -224,6 +246,7 @@ export type ChatMessage = {
     };
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
+    statusRegionMode?: "custom"; // 该消息生成时会话处于自定义状态栏模式（缺省=原生渲染）
     innerMonologue?: string; // AI inner monologue content from [内心] tags
     reasoningText?: string; // 模型思维链（reasoning/CoT）内容，挂在回复批次的第一条气泡上
     stateValues?: StateValue[]; // parsed character state values from inner monologue
@@ -241,6 +264,8 @@ export type ChatMessage = {
         externalId?: string;
         direction?: "inbound" | "outbound" | "local";
         syncedAt?: string;
+        /** 云端主动回复对应的本地触发消息，用于跨时钟因果排序。 */
+        replyAfterLocalMessageId?: string;
     };
     // Group chat fields
     senderCharacterId?: string; // which character sent this assistant message in a group chat
@@ -254,12 +279,30 @@ export type ChatAppSettings = {
     quickActionEnabled?: boolean; // When true, show the floating quick action entry
     browserNotificationsEnabled?: boolean; // When true, send browser Notification API alerts when page is hidden
     enterToSendEnabled?: boolean; // When true, Enter sends chat input and Shift+Enter inserts a newline
+    callVibrationEnabled?: boolean; // 语音/视频来电等待接听时循环振动（默认开；iOS 网页不支持振动则无效果）
+    maxToolRounds?: number; // 单条消息的工具循环轮数上限（默认 16；每轮=一次模型请求，轮内调用条数不限）
+    floatingDockEnabled?: boolean; // 悬浮球贴边半隐藏收拢模式（默认关）
 };
+
+/** 单条消息工具循环轮数上限（默认 16，夹在 1–60 之间） */
+export function getMaxToolRounds(): number {
+    const raw = loadChatAppSettings().maxToolRounds;
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return 16;
+    return Math.max(1, Math.min(60, Math.round(raw)));
+}
+
+/** 会话是否开启线上流式生成（默认关；按会话独立控制，单聊/群聊都生效） */
+export function isSessionStreamingEnabled(session: Pick<ChatSession, "streamOnline" | "streamOffline"> | null | undefined, online: boolean): boolean {
+    if (!session) return false;
+    return online ? session.streamOnline === true : session.streamOffline === true;
+}
 
 export const CHAT_APP_SETTINGS_UPDATED_EVENT = "chat-app-settings-updated";
 export const CHAT_MESSAGE_PUSHED_EVENT = "chat-message-pushed";
 export const CHAT_MESSAGES_DELETED_EVENT = "chat-messages-deleted";
 export const CHAT_REQUEST_REPLY_EVENT = "chat-request-reply";
+/** 长按编辑整批回复后重建消息：携带新消息与编辑后的原文，供云同步回写。 */
+export const CHAT_RESPONSE_BATCH_REPLACED_EVENT = "chat-response-batch-replaced";
 
 // ── Media Preview Map ─────────────────────────
 const MEDIA_PREVIEW_MAP: Record<string, string> = {
@@ -442,10 +485,44 @@ export function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
     return a.id.localeCompare(b.id);
 }
 
+// 按会话缓存排好序的消息：聊天列表每次渲染都会按会话取消息，
+// 每次都从几万条里 filter+sort 会直接把手机卡死。
+let _sortedSessionCache: { source: ChatMessage[]; inplace: number; map: Map<string, ChatMessage[]> } | null = null;
+let _messageInplaceVersion = 0;
+
+/** 就地修改 _messagesCache（push/splice/改某条）后必须调用，让缓存失效。 */
+function bumpMessageVersion(): void {
+    _messageInplaceVersion += 1;
+}
+
+function getSessionMessageListRef(sessionId: string): ChatMessage[] {
+    const source = _loadAllMessages();
+    if (!_sortedSessionCache || _sortedSessionCache.source !== source || _sortedSessionCache.inplace !== _messageInplaceVersion) {
+        const map = new Map<string, ChatMessage[]>();
+        for (const message of source) {
+            const list = map.get(message.sessionId);
+            if (list) list.push(message);
+            else map.set(message.sessionId, [message]);
+        }
+        for (const list of map.values()) list.sort(compareChatMessages);
+        _sortedSessionCache = { source, inplace: _messageInplaceVersion, map };
+    }
+    return _sortedSessionCache.map.get(sessionId) ?? [];
+}
+
 function getSortedSessionMessages(sessionId: string): ChatMessage[] {
-    return _loadAllMessages()
-        .filter(m => m.sessionId === sessionId)
-        .sort(compareChatMessages);
+    const source = _loadAllMessages();
+    if (!_sortedSessionCache || _sortedSessionCache.source !== source || _sortedSessionCache.inplace !== _messageInplaceVersion) {
+        const map = new Map<string, ChatMessage[]>();
+        for (const message of source) {
+            const list = map.get(message.sessionId);
+            if (list) list.push(message);
+            else map.set(message.sessionId, [message]);
+        }
+        for (const list of map.values()) list.sort(compareChatMessages);
+        _sortedSessionCache = { source, inplace: _messageInplaceVersion, map };
+    }
+    return [...(_sortedSessionCache.map.get(sessionId) ?? [])];
 }
 
 function getNextMessageOrder(sessionId: string): number {
@@ -459,6 +536,9 @@ function getNextMessageOrder(sessionId: string): number {
 }
 
 function reindexSessionMessageOrders(sessionId: string): void {
+    // 只载入了最近一段的会话不能重排：拿窗口里的序号去覆盖整库会把
+    // 更早消息的 order 全部打乱。
+    if (_truncatedSessionIds.has(sessionId)) return;
     const ordered = getSortedSessionMessages(sessionId);
     const changed = new Map<string, ChatMessage>();
 
@@ -473,6 +553,10 @@ function reindexSessionMessageOrders(sessionId: string): void {
 }
 
 export function reindexSessionMessageOrdersByTime(sessionId: string): void {
+    if (_truncatedSessionIds.has(sessionId)) {
+        console.warn("[ChatStorage] skip reindex on truncated session:", sessionId);
+        return;
+    }
     const ordered = _loadAllMessages()
         .filter(m => m.sessionId === sessionId)
         .sort((a, b) => {
@@ -504,7 +588,9 @@ export function reindexSessionMessageOrdersByTime(sessionId: string): void {
 }
 
 export function getLastVisibleSessionMessage(sessionId: string): ChatMessage | null {
-    const messages = getSortedSessionMessages(sessionId);
+    // 聊天列表每次渲染都会按会话问一次「最后一条」。原实现返回整段数组的副本，
+    // 2.5 万条的会话被复制一遍纯属浪费；这里直接读内部列表，不复制。
+    const messages = getSessionMessageListRef(sessionId);
     for (let i = messages.length - 1; i >= 0; i -= 1) {
         const msg = messages[i];
         if (!isSessionPreviewCandidate(msg)) continue;
@@ -520,12 +606,14 @@ const DEFAULT_CHAT_APP_SETTINGS: ChatAppSettings = {
     promptViewerEnabled: false,
     quickActionEnabled: false,
     enterToSendEnabled: false,
+    floatingDockEnabled: false,
 };
 
 // ── In-Memory Caches (hydrated from IndexedDB on startup) ──────────
 let _contactsCache: ChatContact[] = [];
 let _sessionsCache: ChatSession[] = [];
 let _messagesCache: ChatMessage[] = [];
+const _truncatedSessionIds = new Set<string>();
 let _hydrated = false;
 let _hydratePromise: Promise<void> | null = null;
 
@@ -652,12 +740,55 @@ function normalizeChatSessions(sessions: ChatSession[]): NormalizedSessionList {
     return { items: normalized, changed, redirects };
 }
 
+// ── 用户主动删除的好友（墓碑）────────────────────────
+// 删好友是「删联系人、留会话」——会话留着，重新加回来才能接上历史记录。
+// 但下面的 restoreContactsForPrivateSessions 是条数据抢救逻辑：它看到
+// 「有会话却没联系人」就认定联系人表丢了，照着会话把联系人重建回来，
+// 于是刚删掉的好友立刻复活。这里把用户的主动删除记一笔，让抢救逻辑跳过
+// 它们；重新加好友时 addChatContact 会自动销掉墓碑。
+const REMOVED_CONTACTS_KEY = "ai_phone_removed_contacts_v1";
+registerKvMigration(REMOVED_CONTACTS_KEY);
+
+function loadRemovedContactIds(): Set<string> {
+    if (typeof window === "undefined") return new Set<string>();
+    try {
+        const raw = kvGet(REMOVED_CONTACTS_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        const ids: string[] = Array.isArray(parsed) ? parsed.filter((id: unknown): id is string => typeof id === "string" && !!id) : [];
+        return new Set<string>(ids);
+    } catch {
+        return new Set<string>();
+    }
+}
+
+function saveRemovedContactIds(ids: Set<string>): void {
+    if (typeof window === "undefined") return;
+    kvSet(REMOVED_CONTACTS_KEY, JSON.stringify([...ids]));
+}
+
+function markContactRemoved(characterId: string): void {
+    if (!characterId) return;
+    const ids = loadRemovedContactIds();
+    if (ids.has(characterId)) return;
+    ids.add(characterId);
+    saveRemovedContactIds(ids);
+}
+
+function unmarkContactRemoved(characterId: string): void {
+    if (!characterId) return;
+    const ids = loadRemovedContactIds();
+    if (!ids.delete(characterId)) return;
+    saveRemovedContactIds(ids);
+}
+
 function restoreContactsForPrivateSessions(contacts: ChatContact[], sessions: ChatSession[]): NormalizedList<ChatContact> {
     const characterIds = new Set(loadCharacters().map(character => character.id));
+    const removedByUser = loadRemovedContactIds();
     const privateSessionsWithMessages = sessions.filter(session =>
         !session.isGroup
         && session.contactId
         && characterIds.has(session.contactId)
+        && !removedByUser.has(session.contactId)
         && Boolean(getLastVisibleSessionMessage(session.id))
     );
     if (privateSessionsWithMessages.length === 0 || contacts.length >= privateSessionsWithMessages.length) {
@@ -711,136 +842,189 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
     items: ChatMessage[];
     changedMessages: ChatMessage[];
 } {
+    // 先做一次「有没有旧数据要迁移」的轻量扫描：绝大多数启动都没有，
+    // 原实现却每次都要复制 + 全量排序 + 建两份 Map，几万条消息在手机上
+    // 会白等一两秒。没有任何待迁移项时直接原样返回。
+    let needsLegacyNormalize = false;
+    for (const message of messages) {
+        if (message.role === "user" && message.mediaType === "tool_result" && !message.nativeToolResult) {
+            needsLegacyNormalize = true;
+            break;
+        }
+        if (message.role === "assistant" && message.mediaType === "tool_result" && !message.nativeToolResult
+            && extractTextToolDirectiveText(message.content)) {
+            needsLegacyNormalize = true;
+            break;
+        }
+        if (message.role === "assistant" && message.mediaType === "tool_notice"
+            && message.rawResponseText && message.responseBatchId
+            && extractTextToolDirectiveText(message.rawResponseText)) {
+            needsLegacyNormalize = true;
+            break;
+        }
+    }
+    if (!needsLegacyNormalize) return { items: messages, changedMessages: [] };
+
     const byId = new Map(messages.map(message => [message.id, message]));
     const changed = new Map<string, ChatMessage>();
     const added: ChatMessage[] = [];
     const sorted = [...messages].sort(compareChatMessages);
 
+    // 按会话分组：下面找「同一条回复的多个副本」只可能在同一会话里，
+    // 绝不能每条工具消息都把全部消息（几万条）扫一遍，否则打开聊天会卡死。
+    const bySession = new Map<string, ChatMessage[]>();
+    for (const message of sorted) {
+        const list = bySession.get(message.sessionId);
+        if (list) list.push(message);
+        else bySession.set(message.sessionId, [message]);
+    }
+    const sessionMessages = (sessionId: string): ChatMessage[] => bySession.get(sessionId) ?? [];
+
+    // 第一步永远要做：老数据里 user 角色的工具结果统一改回 tool 角色（不需要扫描）。
     for (const original of sorted) {
         const current = byId.get(original.id) || original;
-
         if (current.role === "user" && current.mediaType === "tool_result" && !current.nativeToolResult) {
             const normalized = { ...current, role: "tool" as const };
             byId.set(current.id, normalized);
             changed.set(current.id, normalized);
-            continue;
-        }
-
-        if (current.role !== "assistant" || current.mediaType !== "tool_result" || current.nativeToolResult) continue;
-        const directiveText = extractTextToolDirectiveText(current.content);
-        if (!directiveText) continue;
-
-        const currentTime = parseIsoTime(current.createdAt);
-        const candidateCopies = sorted
-            .map(message => byId.get(message.id) || message)
-            .filter(message => {
-                if (
-                    message.sessionId !== current.sessionId
-                    || message.role !== "assistant"
-                    || message.mediaType !== "tool_notice"
-                    || !message.rawResponseText
-                ) return false;
-                if (message.rawResponseText === current.content) return true;
-                const copyTime = parseIsoTime(message.createdAt);
-                return Math.abs(copyTime - currentTime) < 60_000
-                    && extractTextToolDirectiveText(message.rawResponseText) === directiveText;
-            });
-        const copyGroups = new Map<string, ChatMessage[]>();
-        for (const copy of candidateCopies) {
-            if (!copy.responseBatchId) continue;
-            const group = copyGroups.get(copy.responseBatchId) || [];
-            group.push(copy);
-            copyGroups.set(copy.responseBatchId, group);
-        }
-        const currentOrder = getStableMessageOrder(current);
-        const matchingCopies = [...copyGroups.values()].sort((left, right) => {
-            const score = (group: ChatMessage[]) => Math.min(...group.map(copy => {
-                const copyOrder = getStableMessageOrder(copy);
-                if (currentOrder !== null && copyOrder !== null) {
-                    return copyOrder >= currentOrder
-                        ? copyOrder - currentOrder
-                        : 1_000_000 + currentOrder - copyOrder;
-                }
-                return Math.abs(parseIsoTime(copy.createdAt) - currentTime);
-            }));
-            return score(left) - score(right);
-        })[0] || [];
-
-        const responseBatchId = matchingCopies[0]?.responseBatchId || current.responseBatchId || createResponseBatchId();
-        const copyOrders = matchingCopies
-            .map(message => getStableMessageOrder(message))
-            .filter((order): order is number => order !== null);
-        const nextOrder = copyOrders.length > 0
-            ? Math.max(...copyOrders) + 0.0001
-            : current.order;
-        const normalizedCall: ChatMessage = {
-            ...current,
-            content: directiveText,
-            mediaType: "tool_call",
-            responseBatchId,
-            rawResponseText: undefined,
-            order: nextOrder,
-        };
-        byId.set(current.id, normalizedCall);
-        changed.set(current.id, normalizedCall);
-
-        for (const copy of matchingCopies) {
-            const normalizedCopy: ChatMessage = {
-                ...copy,
-                mediaType: undefined,
-                responseBatchId,
-            };
-            byId.set(copy.id, normalizedCopy);
-            changed.set(copy.id, normalizedCopy);
         }
     }
 
-    for (const original of sorted) {
-        const current = byId.get(original.id) || original;
-        if (
-            current.role !== "assistant"
-            || current.mediaType !== "tool_notice"
-            || !current.rawResponseText
-            || !current.responseBatchId
-        ) continue;
-        const directiveText = extractTextToolDirectiveText(current.rawResponseText);
-        if (!directiveText) continue;
+    // 没有待迁移的旧式工具结果时直接跳过，正常数据打开聊天几乎零开销。
+    const hasLegacyToolResult = sorted.some(message => (
+        message.role === "assistant"
+        && message.mediaType === "tool_result"
+        && !message.nativeToolResult
+        && Boolean(extractTextToolDirectiveText(message.content))
+    ));
 
-        const batchCopies = sorted
-            .map(message => byId.get(message.id) || message)
-            .filter(message =>
-                message.sessionId === current.sessionId
-                && message.responseBatchId === current.responseBatchId
-                && message.role === "assistant"
-                && message.mediaType === "tool_notice"
-            );
-        for (const copy of batchCopies) {
-            const normalizedCopy: ChatMessage = { ...copy, mediaType: undefined };
-            byId.set(copy.id, normalizedCopy);
-            changed.set(copy.id, normalizedCopy);
+    if (hasLegacyToolResult) {
+        for (const original of sorted) {
+            const current = byId.get(original.id) || original;
+            if (current.role !== "assistant" || current.mediaType !== "tool_result" || current.nativeToolResult) continue;
+            const directiveText = extractTextToolDirectiveText(current.content);
+            if (!directiveText) continue;
+
+            const currentTime = parseIsoTime(current.createdAt);
+            const candidateCopies = sessionMessages(current.sessionId)
+                .map(message => byId.get(message.id) || message)
+                .filter(message => {
+                    if (
+                        message.role !== "assistant"
+                        || message.mediaType !== "tool_notice"
+                        || !message.rawResponseText
+                    ) return false;
+                    if (message.rawResponseText === current.content) return true;
+                    const copyTime = parseIsoTime(message.createdAt);
+                    return Math.abs(copyTime - currentTime) < 60_000
+                        && extractTextToolDirectiveText(message.rawResponseText) === directiveText;
+                });
+            const copyGroups = new Map<string, ChatMessage[]>();
+            for (const copy of candidateCopies) {
+                if (!copy.responseBatchId) continue;
+                const group = copyGroups.get(copy.responseBatchId) || [];
+                group.push(copy);
+                copyGroups.set(copy.responseBatchId, group);
+            }
+            const currentOrder = getStableMessageOrder(current);
+            const matchingCopies = [...copyGroups.values()].sort((left, right) => {
+                const score = (group: ChatMessage[]) => Math.min(...group.map(copy => {
+                    const copyOrder = getStableMessageOrder(copy);
+                    if (currentOrder !== null && copyOrder !== null) {
+                        return copyOrder >= currentOrder
+                            ? copyOrder - currentOrder
+                            : 1_000_000 + currentOrder - copyOrder;
+                    }
+                    return Math.abs(parseIsoTime(copy.createdAt) - currentTime);
+                }));
+                return score(left) - score(right);
+            })[0] || [];
+
+            const responseBatchId = matchingCopies[0]?.responseBatchId || current.responseBatchId || createResponseBatchId();
+            const copyOrders = matchingCopies
+                .map(message => getStableMessageOrder(message))
+                .filter((order): order is number => order !== null);
+            const nextOrder = copyOrders.length > 0
+                ? Math.max(...copyOrders) + 0.0001
+                : current.order;
+            const normalizedCall: ChatMessage = {
+                ...current,
+                content: directiveText,
+                mediaType: "tool_call",
+                responseBatchId,
+                rawResponseText: undefined,
+                order: nextOrder,
+            };
+            byId.set(current.id, normalizedCall);
+            changed.set(current.id, normalizedCall);
+
+            for (const copy of matchingCopies) {
+                const normalizedCopy: ChatMessage = {
+                    ...copy,
+                    mediaType: undefined,
+                    responseBatchId,
+                };
+                byId.set(copy.id, normalizedCopy);
+                changed.set(copy.id, normalizedCopy);
+            }
         }
+    }
 
-        const copyOrders = batchCopies
-            .map(message => getStableMessageOrder(message))
-            .filter((order): order is number => order !== null);
-        const toolCall: ChatMessage = {
-            id: createMessageId(),
-            sessionId: current.sessionId,
-            role: "assistant",
-            content: directiveText,
-            status: current.status,
-            createdAt: current.createdAt,
-            order: copyOrders.length > 0 ? Math.max(...copyOrders) + 0.0001 : current.order,
-            responseBatchId: current.responseBatchId,
-            responseRoundId: current.responseRoundId,
-            editableResponseText: current.editableResponseText,
-            mediaType: "tool_call",
-            senderCharacterId: current.senderCharacterId,
-            senderName: current.senderName,
-        };
-        added.push(toolCall);
-        byId.set(toolCall.id, toolCall);
-        changed.set(toolCall.id, toolCall);
+    const hasLegacyToolNotice = sorted.some(message => (
+        message.role === "assistant"
+        && message.mediaType === "tool_notice"
+        && Boolean(message.rawResponseText)
+        && Boolean(message.responseBatchId)
+        && Boolean(extractTextToolDirectiveText(message.rawResponseText || ""))
+    ));
+
+    if (hasLegacyToolNotice) {
+        for (const original of sorted) {
+            const current = byId.get(original.id) || original;
+            if (
+                current.role !== "assistant"
+                || current.mediaType !== "tool_notice"
+                || !current.rawResponseText
+                || !current.responseBatchId
+            ) continue;
+            const directiveText = extractTextToolDirectiveText(current.rawResponseText);
+            if (!directiveText) continue;
+
+            const batchCopies = sessionMessages(current.sessionId)
+                .map(message => byId.get(message.id) || message)
+                .filter(message =>
+                    message.responseBatchId === current.responseBatchId
+                    && message.role === "assistant"
+                    && message.mediaType === "tool_notice"
+                );
+            for (const copy of batchCopies) {
+                const normalizedCopy: ChatMessage = { ...copy, mediaType: undefined };
+                byId.set(copy.id, normalizedCopy);
+                changed.set(copy.id, normalizedCopy);
+            }
+
+            const copyOrders = batchCopies
+                .map(message => getStableMessageOrder(message))
+                .filter((order): order is number => order !== null);
+            const toolCall: ChatMessage = {
+                id: createMessageId(),
+                sessionId: current.sessionId,
+                role: "assistant",
+                content: directiveText,
+                status: current.status,
+                createdAt: current.createdAt,
+                order: copyOrders.length > 0 ? Math.max(...copyOrders) + 0.0001 : current.order,
+                responseBatchId: current.responseBatchId,
+                responseRoundId: current.responseRoundId,
+                editableResponseText: current.editableResponseText,
+                mediaType: "tool_call",
+                senderCharacterId: current.senderCharacterId,
+                senderName: current.senderName,
+            };
+            added.push(toolCall);
+            byId.set(toolCall.id, toolCall);
+            changed.set(toolCall.id, toolCall);
+        }
     }
 
     return {
@@ -852,6 +1036,9 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
 function refreshSessionPreviewMetadata(sessions: ChatSession[]): NormalizedList<ChatSession> {
     let changed = false;
     const items = sessions.map(session => {
+        // 窗口模式下，未载入全部历史的会话不能拿窗口最后一条去覆盖整段会话的
+        // 预览：万一会话末尾刚好没被读到，列表就会被写成「暂无消息」。
+        if (_truncatedSessionIds.has(session.id) && session.lastMessageId) return session;
         const lastMsg = getLastVisibleSessionMessage(session.id);
         const nextLastMessageId = lastMsg?.id;
         const nextPreview = lastMsg ? getChatMessagePreview(lastMsg) : "";
@@ -879,10 +1066,36 @@ function refreshSessionPreviewMetadata(sessions: ChatSession[]): NormalizedList<
  * before any chat data is accessed. Concurrent calls share the same promise;
  * a failed attempt allows the next call to retry.
  */
+function nowMs(): number {
+    return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+export type ChatHydrationMetrics = {
+    /** IndexedDB 读出 6 万多条要多久 */
+    readMs: number;
+    /** 旧工具消息迁移 + 会话整理耗时 */
+    normalizeMs: number;
+    totalMs: number;
+    messages: number;
+    sessions: number;
+    contacts: number;
+    at: string;
+};
+
+let _hydrationMetrics: ChatHydrationMetrics | null = null;
+
+export function getChatHydrationMetrics(): ChatHydrationMetrics | null {
+    return _hydrationMetrics;
+}
+
 export function hydrateChatStorage(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return Promise.resolve();
     if (_hydratePromise) return _hydratePromise;
-    _hydratePromise = initChatDb().then(data => {
+    const startedAt = nowMs();
+    _hydratePromise = initChatDb({ messageLimitPerSession: CHAT_MESSAGE_WINDOW_PER_SESSION }).then(data => {
+        const readDoneAt = nowMs();
+        _truncatedSessionIds.clear();
+        for (const sessionId of data.truncatedSessionIds || []) _truncatedSessionIds.add(sessionId);
         const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
         _messagesCache = normalizedToolHistory.items;
         if (normalizedToolHistory.changedMessages.length > 0) {
@@ -898,6 +1111,17 @@ export function hydrateChatStorage(): Promise<void> {
         if (normalizedContacts.changed) dbReplaceContacts(normalizedContacts.items);
         if (normalizedSessions.changed || redirectedMessages > 0 || refreshedSessions.changed) dbReplaceSessions(refreshedSessions.items);
         _hydrated = true;
+        const finishedAt = nowMs();
+        _hydrationMetrics = {
+            readMs: Math.round(readDoneAt - startedAt),
+            normalizeMs: Math.round(finishedAt - readDoneAt),
+            totalMs: Math.round(finishedAt - startedAt),
+            messages: _messagesCache.length,
+            sessions: _sessionsCache.length,
+            contacts: _contactsCache.length,
+            at: new Date().toISOString(),
+        };
+        console.info("[ChatStorage] hydrated", _hydrationMetrics);
     }).catch(err => {
         console.warn("[ChatStorage] hydration failed, will retry on next call:", err);
         _hydratePromise = null;
@@ -907,6 +1131,40 @@ export function hydrateChatStorage(): Promise<void> {
 
 export function isChatStorageHydrated(): boolean {
     return _hydrated;
+}
+
+/** 这个会话在内存里是否只载入了最近一段（更早的仍在 IndexedDB 里）。 */
+export function isSessionHistoryTruncated(sessionId: string): boolean {
+    return _truncatedSessionIds.has(sessionId);
+}
+
+/**
+ * 把某个会话的完整历史读回内存。只由用户明确点「载入全部历史」时调用：
+ * 几万条的会话会重新占用较多内存，不适合自动做。
+ */
+export async function loadFullSessionHistory(sessionId: string): Promise<number> {
+    if (!_truncatedSessionIds.has(sessionId)) return 0;
+    const rows = await dbLoadSessionMessages(sessionId);
+    const byId = new Map(rows.map((message) => [message.id, message]));
+    let added = 0;
+    _messagesCache = _messagesCache.filter((message) => {
+        if (message.sessionId !== sessionId) return true;
+        return byId.has(message.id);
+    });
+    const loadedIds = new Set(_messagesCache.filter((message) => message.sessionId === sessionId).map((message) => message.id));
+    for (const message of rows) {
+        if (loadedIds.has(message.id)) continue;
+        _messagesCache.push(message);
+        added += 1;
+    }
+    // 用库里的最新版本覆盖窗口内可能过期的副本
+    _messagesCache = _messagesCache.map((message) => message.sessionId === sessionId ? (byId.get(message.id) || message) : message);
+    _truncatedSessionIds.delete(sessionId);
+    bumpMessageVersion();
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } }));
+    }
+    return added;
 }
 
 function _loadAllMessages(): ChatMessage[] {
@@ -936,6 +1194,9 @@ export function saveChatContacts(contacts: ChatContact[]) {
 }
 
 export function addChatContact(characterId: string): ChatContact | null {
+    // 任何一条"重新加上好友"的路径都会走到这里（通过好友申请、搜索添加、
+    // 后台引擎重新建联系），统一在这里解除删除状态，不会漏。
+    unmarkContactRemoved(characterId);
     const contacts = loadChatContacts();
     if (contacts.find(c => c.characterId === characterId)) return null; // already exists
 
@@ -951,6 +1212,7 @@ export function addChatContact(characterId: string): ChatContact | null {
 export function removeChatContact(characterId: string) {
     const contacts = loadChatContacts();
     saveChatContacts(contacts.filter(c => c.characterId !== characterId));
+    markContactRemoved(characterId);
 }
 
 // ── CRUD for Sessions ─────────────────────────
@@ -1029,6 +1291,23 @@ export function deleteChatSession(sessionId: string) {
     clearChatSessionMessages(sessionId); // Cleanup associated messages
 }
 
+// 把一个会话的全部消息挪到另一个会话名下（重复会话合并用）。
+// 两边的 order 序号各自从 0 起，直接混排会串位，挪完后按时间重排目标会话。
+export function reassignChatSessionMessages(fromSessionId: string, toSessionId: string): number {
+    if (fromSessionId === toSessionId) return 0;
+    const changed: ChatMessage[] = [];
+    _messagesCache = _messagesCache.map(message => {
+        if (message.sessionId !== fromSessionId) return message;
+        const updated = { ...message, sessionId: toSessionId };
+        changed.push(updated);
+        return updated;
+    });
+    if (changed.length === 0) return 0;
+    dbPutMessages(changed);
+    reindexSessionMessageOrdersByTime(toSessionId);
+    return changed.length;
+}
+
 // ── CRUD for Messages ─────────────────────────
 export function loadChatMessages(sessionId: string, limit?: number): ChatMessage[] {
     const all = getSortedSessionMessages(sessionId);
@@ -1052,11 +1331,14 @@ export function createToolExecutionId(): string {
     return `toolrun_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "status"> & { status?: ChatMessageStatus }): ChatMessage {
+export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "status"> & {
+    status?: ChatMessageStatus;
+    createdAt?: string;
+}): ChatMessage {
     let newMsg: ChatMessage = {
         ...msg,
         id: createMessageId(),
-        createdAt: new Date().toISOString(),
+        createdAt: msg.createdAt || new Date().toISOString(),
         order: getNextMessageOrder(msg.sessionId),
         status: msg.status || "sent"
     };
@@ -1068,19 +1350,30 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     }
 
     _messagesCache.push(newMsg);
+    bumpMessageVersion();
     dbPutMessage(newMsg);
 
     // Auto update session last message only for records that can produce a list preview.
+    // 优化：直接增量更新内存会话缓存并异步写单条，避免每次发送都走 loadChatSessions +
+    // saveChatSessions 触发全量会话预览重算（会话/消息多了以后会明显卡顿）。
     const preview = getChatMessagePreview(newMsg);
-    const sessions = loadChatSessions();
-    const sessIdx = sessions.findIndex(s => s.id === msg.sessionId);
+    const sessIdx = _sessionsCache.findIndex(s => s.id === msg.sessionId);
     if (sessIdx !== -1 && isSessionPreviewCandidate(newMsg)) {
-        sessions[sessIdx].lastMessageId = newMsg.id;
-        if (preview) {
-            sessions[sessIdx].lastMessagePreview = preview;
+        const target = _sessionsCache[sessIdx];
+        target.lastMessageId = newMsg.id;
+        if (preview) target.lastMessagePreview = preview;
+        target.updatedAt = newMsg.createdAt;
+        dbPutSessions([target]);
+    } else if (sessIdx === -1) {
+        // 缓存未命中（极端情况）：回退全量路径，保证列表预览仍会刷新
+        const sessions = loadChatSessions();
+        const idx2 = sessions.findIndex(s => s.id === msg.sessionId);
+        if (idx2 !== -1 && isSessionPreviewCandidate(newMsg)) {
+            sessions[idx2].lastMessageId = newMsg.id;
+            if (preview) sessions[idx2].lastMessagePreview = preview;
+            sessions[idx2].updatedAt = newMsg.createdAt;
+            saveChatSessions(sessions);
         }
-        sessions[sessIdx].updatedAt = newMsg.createdAt;
-        saveChatSessions(sessions);
     }
 
     if (typeof window !== "undefined") {
@@ -1103,6 +1396,7 @@ export function upsertImportedChatMessage(msg: ChatMessage): { message: ChatMess
     };
 
     _messagesCache.push(newMsg);
+    bumpMessageVersion();
     dbPutMessage(newMsg);
 
     const preview = getChatMessagePreview(newMsg);
@@ -1422,6 +1716,7 @@ export function editChatMessage(messageId: string, newContent: string) {
     const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
     if (msgIdx !== -1) {
         _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], content: newContent };
+        bumpMessageVersion();
         dbPutMessage(_messagesCache[msgIdx]);
 
         const sessionId = _messagesCache[msgIdx].sessionId;
@@ -1440,6 +1735,7 @@ export function retractChatMessage(messageId: string) {
     const msgIdx = _messagesCache.findIndex(m => m.id === messageId);
     if (msgIdx !== -1) {
         _messagesCache[msgIdx] = { ..._messagesCache[msgIdx], isRetracted: true };
+        bumpMessageVersion();
         dbPutMessage(_messagesCache[msgIdx]);
 
         const sessionId = _messagesCache[msgIdx].sessionId;
@@ -1597,6 +1893,12 @@ export type FollowUpSchedule = {
     fireAt: number;   // timestamp (ms) when next follow-up should fire
     count: number;     // how many follow-ups already sent
     delaySec?: number; // actual computed delay (for {{delay}} prompt template)
+    /** emotion: emotion threshold reached; check: wait and re-check later */
+    mode?: "emotion" | "check";
+    /** consecutive "not yet" checks, prevents endless polling */
+    checks?: number;
+    emotionScore?: number;
+    emotionLabel?: string;
 };
 
 export function loadAllFollowUpSchedules(): FollowUpSchedule[] {
@@ -1632,6 +1934,7 @@ export function updateMessageMediaStatus(messageId: string, newStatus: "pending"
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
         _messagesCache[idx] = { ..._messagesCache[idx], mediaData: { ..._messagesCache[idx].mediaData, status: newStatus } };
+        bumpMessageVersion();
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -1641,6 +1944,7 @@ export function updateMessageMediaData(messageId: string, data: ChatMessage["med
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
         _messagesCache[idx] = { ..._messagesCache[idx], mediaData: data };
+        bumpMessageVersion();
         dbPutMessage(_messagesCache[idx]);
     }
 }
@@ -1649,7 +1953,44 @@ export function updateMessageMediaUrl(messageId: string, mediaUrl: string) {
     const idx = _messagesCache.findIndex(m => m.id === messageId);
     if (idx !== -1) {
         _messagesCache[idx] = { ..._messagesCache[idx], mediaUrl };
+        bumpMessageVersion();
         dbPutMessage(_messagesCache[idx]);
+    }
+}
+
+/**
+ * 语音合成结果落库：优先走内存缓存（当前会话可见时同步生效）；缓存里没有
+ * （合成期间用户已切走会话）就直接读库改库——合成一次的音频绝不能丢，
+ * 丢了就是下一次白花钱的重新合成。
+ */
+export async function persistMessageVoiceAudio(
+    messageId: string,
+    mediaUrl: string,
+    synthesizedFromText: string,
+): Promise<void> {
+    const idx = _messagesCache.findIndex(m => m.id === messageId);
+    if (idx !== -1) {
+        const next = {
+            ..._messagesCache[idx],
+            mediaUrl,
+            mediaData: { ..._messagesCache[idx].mediaData, synthesizedFromText },
+        };
+        _messagesCache[idx] = next;
+        bumpMessageVersion();
+        dbPutMessage(next);
+        return;
+    }
+    try {
+        const stored = await chatDb.messages.get(messageId);
+        if (stored) {
+            await chatDb.messages.put({
+                ...stored,
+                mediaUrl,
+                mediaData: { ...stored.mediaData, synthesizedFromText },
+            });
+        }
+    } catch (err) {
+        console.warn("[ChatDB] persist voice audio failed:", err);
     }
 }
 
@@ -1661,6 +2002,7 @@ export function updateChatMessage(
     if (idx === -1) return null;
 
     _messagesCache[idx] = { ..._messagesCache[idx], ...patch };
+    bumpMessageVersion();
     const updated = _messagesCache[idx];
     dbPutMessage(updated);
 
@@ -1677,23 +2019,61 @@ export function updateChatMessage(
     return updated;
 }
 
-function replacePhotoDirectiveDescription(text: string | undefined, oldDescription: string, nextDescription: string): string | undefined {
+/** 更新单条消息的送达/已读/已回复等聊天行为状态（角色聊天行为服务与聊天室共用）。 */
+export function updateChatMessageStatus(
+    messageId: string,
+    patch: {
+        status?: ChatMessageStatus;
+        deliveredAt?: string;
+        readAt?: string;
+        repliedAt?: string;
+        readByUser?: boolean;
+        userReadAt?: string;
+    },
+): ChatMessage | null {
+    const idx = _messagesCache.findIndex(m => m.id === messageId);
+    if (idx === -1) return null;
+    _messagesCache[idx] = { ..._messagesCache[idx], ...patch };
+    bumpMessageVersion();
+    const updated = _messagesCache[idx];
+    dbPutMessage(updated);
+    emitChatPluginEvent("message.updated", { id: messageId, patch });
+    return updated;
+}
+
+function replacePhotoDirectiveDescription(
+    text: string | undefined,
+    oldDescription: string,
+    nextDescription: string,
+    nextUseReferenceImage?: boolean,
+): string | undefined {
     const oldDesc = oldDescription.trim();
     const nextDesc = nextDescription.trim();
-    if (!text || !oldDesc || !nextDesc || oldDesc === nextDesc) return text;
+    // 原描述必须匹配到具体那一条照片标签才改：一条回复里可能有多张照片，
+    // 放宽成"原描述为空也改"会把其它照片的描述一并覆盖。
+    if (!text || !oldDesc || !nextDesc) return text;
 
     let changed = false;
     const withExplicitMode = text.replace(/\[照片[:：]\s*(使用参考图|不使用参考图)\s*[:：]\s*([^\]]+?)\]/g, (full, mode: string, desc: string) => {
         if (desc.trim() !== oldDesc) return full;
+        const targetMode = nextUseReferenceImage !== undefined
+            ? (nextUseReferenceImage ? "使用参考图" : "不使用参考图")
+            : mode;
+        if (targetMode === mode && desc.trim() === nextDesc) return full;
         changed = true;
-        return `[照片:${mode}:${nextDesc}]`;
+        return `[照片:${targetMode}:${nextDesc}]`;
     });
     if (changed) return withExplicitMode;
 
     return text.replace(/\[照片[:：]\s*([^\]]+?)\]/g, (full, desc: string) => {
         if (desc.trim() !== oldDesc) return full;
+        const targetMode = nextUseReferenceImage !== undefined
+            ? (nextUseReferenceImage ? "使用参考图" : "不使用参考图")
+            : undefined;
+        const replacement = targetMode ? `[照片:${targetMode}:${nextDesc}]` : `[照片:${nextDesc}]`;
+        if (replacement === full) return full;
         changed = true;
-        return `[照片:${nextDesc}]`;
+        return replacement;
     });
 }
 
@@ -1701,13 +2081,14 @@ export function syncChatGeneratedImagePromptText(
     messageId: string,
     oldDescription: string,
     nextDescription: string,
+    nextUseReferenceImage?: boolean,
 ): ChatMessage[] {
     const target = _messagesCache.find(m => m.id === messageId);
     if (!target) return [];
 
     const changed = new Map<string, ChatMessage>();
-    const targetNextRaw = replacePhotoDirectiveDescription(target.rawResponseText, oldDescription, nextDescription);
-    const targetNextEditable = replacePhotoDirectiveDescription(target.editableResponseText, oldDescription, nextDescription);
+    const targetNextRaw = replacePhotoDirectiveDescription(target.rawResponseText, oldDescription, nextDescription, nextUseReferenceImage);
+    const targetNextEditable = replacePhotoDirectiveDescription(target.editableResponseText, oldDescription, nextDescription, nextUseReferenceImage);
 
     if (target.rawResponseText && targetNextRaw && targetNextRaw !== target.rawResponseText && target.responseBatchId) {
         for (const msg of _messagesCache) {
@@ -1756,6 +2137,7 @@ export function replaceMessageWithParts(
 
     // Remove original
     _messagesCache.splice(idx, 1);
+    bumpMessageVersion();
     dbDeleteMessage(originalId);
 
     // Insert parsed parts at the same position, preserving timestamp
@@ -1786,6 +2168,7 @@ export function replaceMessageWithParts(
             senderName: original.senderName,
         };
         _messagesCache.splice(idx + i, 0, newMsg);
+        bumpMessageVersion();
         dbPutMessage(newMsg);
         newMsgs.push(newMsg);
     }
@@ -1802,6 +2185,7 @@ export function replaceResponseBatchWithParts(
     parts: { content: string; mediaType?: ChatMessage["mediaType"]; mediaData?: ChatMessage["mediaData"] }[],
     options?: {
         statusPanel?: string;
+        statusRegionMode?: "custom";
         innerMonologue?: string;
         reasoningText?: string;
         stateValues?: StateValue[];
@@ -1843,7 +2227,11 @@ export function replaceResponseBatchWithParts(
         rawResponseText,
         responseRoundId: firstMessage.responseRoundId,
         editableResponseText: firstMessage.editableResponseText,
+        // 云消息身份必须跟着走：丢了它，微信云同步下一轮会把原文当成「还没导入过」
+        // 再导一遍，编辑后的版本和原文并存（编辑一次多一条）。
+        cloudSync: firstMessage.cloudSync,
         statusPanel: index === (options?.metaPartIndex ?? 0) ? options?.statusPanel : undefined,
+        statusRegionMode: index === (options?.metaPartIndex ?? 0) && options?.statusPanel ? options?.statusRegionMode : undefined,
         innerMonologue: index === (options?.metaPartIndex ?? 0) ? options?.innerMonologue : undefined,
         reasoningText: index === (options?.metaPartIndex ?? 0) ? options?.reasoningText : undefined,
         stateValues: index === (options?.metaPartIndex ?? 0) ? options?.stateValues : undefined,
@@ -1866,6 +2254,7 @@ export function replaceResponseBatchWithParts(
             responseBatchId,
             responseRoundId: firstMessage.responseRoundId,
             editableResponseText: firstMessage.editableResponseText,
+            cloudSync: firstMessage.cloudSync,
             followUpIndex: firstMessage.followUpIndex,
             senderCharacterId: firstMessage.senderCharacterId,
             senderName: firstMessage.senderName,
@@ -1874,6 +2263,7 @@ export function replaceResponseBatchWithParts(
     const newMessages = toolCallMessage ? [...visibleMessages, toolCallMessage] : visibleMessages;
 
     _messagesCache.splice(insertIdx, 0, ...newMessages);
+    bumpMessageVersion();
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);
 
@@ -1892,7 +2282,20 @@ export function replaceResponseBatchWithParts(
         saveChatSessions(sessions);
     }
 
+    dispatchResponseBatchReplaced(sessionId, newMessages, rawResponseText);
     return newMessages;
+}
+
+/**
+ * 整批回复被编辑重建：这里不能走 CHAT_MESSAGE_PUSHED / CHAT_MESSAGES_DELETED
+ * （前者会被当成新消息新建云端对象，后者会把云端原件删掉），所以单独发一个事件，
+ * 由云同步侧「就地覆盖同一条云消息」。
+ */
+function dispatchResponseBatchReplaced(sessionId: string, messages: ChatMessage[], rawResponseText: string): void {
+    if (typeof window === "undefined" || messages.length === 0) return;
+    window.dispatchEvent(new CustomEvent(CHAT_RESPONSE_BATCH_REPLACED_EVENT, {
+        detail: { sessionId, messages, rawResponseText },
+    }));
 }
 
 export function replaceGroupResponseRound(
@@ -1906,6 +2309,7 @@ export function replaceGroupResponseRound(
         rawResponseText?: string;
         responseBatchId?: string;
         statusPanel?: string;
+        statusRegionMode?: "custom";
         innerMonologue?: string;
         reasoningText?: string;
         stateValues?: StateValue[];
@@ -1946,7 +2350,9 @@ export function replaceGroupResponseRound(
         rawResponseText: msg.rawResponseText,
         responseRoundId,
         editableResponseText,
+        cloudSync: firstMessage.cloudSync,
         statusPanel: msg.statusPanel,
+        statusRegionMode: msg.statusRegionMode,
         innerMonologue: msg.innerMonologue,
         reasoningText: msg.reasoningText,
         stateValues: msg.stateValues,
@@ -1957,6 +2363,7 @@ export function replaceGroupResponseRound(
     }));
 
     _messagesCache.splice(insertIdx, 0, ...newMessages);
+    bumpMessageVersion();
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);
 

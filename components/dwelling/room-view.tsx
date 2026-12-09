@@ -5,6 +5,7 @@ import { Wand2 } from "lucide-react";
 import type { DwellingRoom, DwellingFurniture, DwellingFurnitureItem } from "@/lib/dwelling-storage";
 import { resolveFurnitureMarker } from "@/lib/dwelling-engine";
 import { DWELLING_IMAGE_CANCELED_ERROR } from "@/lib/dwelling-image";
+import { DWELLING_PERIOD_LABELS, getDwellingPeriod, type DwellingTrace } from "@/lib/dwelling-traces";
 
 export type DwellingRoomImageStatus = "ambient" | "generating" | "ready" | "failed";
 
@@ -24,6 +25,10 @@ type RoomViewProps = {
     onToggleImage: () => void;
     onRetryImage: () => void;
     onCancelImage: () => void;
+    traces?: DwellingTrace[];
+    onClearTrace?: (traceId: string) => void;
+    /** 角色所在时区；空值跟随本机时间 */
+    timeZone?: string | null;
 };
 
 /** 与 dwelling-engine 的 clamp 范围保持一致：避开顶部玻璃栏区和底部引言区 */
@@ -33,20 +38,34 @@ const LONG_PRESS_TOLERANCE = 10;
 
 function ikey(roomId: string, itemId: string) { return `${roomId}_${itemId}`; }
 
-function formatStageTime(): string {
-    const d = new Date();
-    let h = d.getHours();
-    const ampm = h >= 12 ? "PM" : "AM";
-    h = h % 12;
-    if (h === 0) h = 12;
-    return `${String(h).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")} ${ampm}`;
+function formatStageTime(now: Date, timeZone?: string | null): string {
+    const zone = String(timeZone || "").trim();
+    let h = now.getHours();
+    let m = now.getMinutes();
+    if (zone) {
+        try {
+            const parts = new Intl.DateTimeFormat("en-US", {
+                timeZone: zone,
+                hour: "2-digit",
+                minute: "2-digit",
+                hourCycle: "h23",
+            }).formatToParts(now);
+            const hour = Number(parts.find(part => part.type === "hour")?.value);
+            const minute = Number(parts.find(part => part.type === "minute")?.value);
+            if (Number.isFinite(hour)) h = hour;
+            if (Number.isFinite(minute)) m = minute;
+        } catch { /* 时区无效就退回本机时间 */ }
+    }
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
 }
+
 
 export function RoomView({
     room, itemHtmlCache, loadingItemKeys, lastItemError,
     onExploreItem, onOpenItem, onMoveMarker,
     imageUrl, imageStatus, imageError, imageEnabled, imageConfigured,
     onToggleImage, onRetryImage, onCancelImage,
+    traces, onClearTrace, timeZone,
 }: RoomViewProps) {
     const [viewMode, setViewMode] = useState<"stage" | "list">("stage");
     const [sheetFurnitureId, setSheetFurnitureId] = useState<string | null>(null);
@@ -63,6 +82,24 @@ export function RoomView({
         const t = setTimeout(() => setTip(null), 2600);
         return () => clearTimeout(t);
     }, [tip]);
+
+    // 光线跟着真实时间走：每 30 秒刷新一次，切回前台/窗口聚焦时也刷新
+    const [now, setNow] = useState(() => new Date());
+    useEffect(() => {
+        const tick = () => setNow(new Date());
+        tick();
+        const timer = window.setInterval(tick, 30 * 1000);
+        document.addEventListener("visibilitychange", tick);
+        window.addEventListener("focus", tick);
+        return () => {
+            window.clearInterval(timer);
+            document.removeEventListener("visibilitychange", tick);
+            window.removeEventListener("focus", tick);
+        };
+    }, []);
+
+    const period = getDwellingPeriod(now, timeZone);
+    const periodLabel = DWELLING_PERIOD_LABELS[period];
 
     const stageRef = useRef<HTMLDivElement | null>(null);
     const [stageSize, setStageSize] = useState<{ w: number; h: number } | null>(null);
@@ -254,7 +291,7 @@ export function RoomView({
 
     // ── 舞台视图 ──
     return (
-        <div className="dw2-stage" ref={stageRef}>
+        <div className="dw2-stage" ref={stageRef} data-period={period}>
             {/* 氛围底图（生图未就绪时可见） */}
             <div className="dw2-ambient">
                 <div className="dw2-l1" /><div className="dw2-l2" /><div className="dw2-l3" />
@@ -278,6 +315,8 @@ export function RoomView({
             {imageUrl && imageStatus === "ready" && (
                 <img className="dw2-img" src={imageUrl} alt={room.name} draggable={false} />
             )}
+
+            <div className="dw2-daylight" data-period={period} />
 
             <div className="dw2-scrim-top" />
             <div className="dw2-scrim-bottom" />
@@ -325,12 +364,20 @@ export function RoomView({
 
             {/* 底部：氛围引言 + 元信息 */}
             <div className="dw2-bottom">
+                {traces && traces.length > 0 && (
+                    <div className="dw2-traces">
+                        <span className="dw2-traces-label">房间里</span>
+                        {traces.slice(-6).map(trace => (
+                            <TraceChip key={trace.id} label={trace.label} onClear={() => onClearTrace?.(trace.id)} />
+                        ))}
+                    </div>
+                )}
                 <div className="dw2-qline">
                     <span className="dw2-qbar" />
                     <p className="dw2-quote">{room.description}</p>
                 </div>
                 <div className="dw2-meta">
-                    <span className="dw2-time">{formatStageTime()}</span>
+                    <span className="dw2-time">{formatStageTime(now, timeZone)} · {periodLabel}</span>
                     <span className="dw2-ops">
                         {imageEnabled && imageConfigured && imageStatus === "ready" && (
                             <button className="dw2-op" onClick={() => setConfirmAction("regen")} title="重新生成房间图">↻</button>
@@ -497,5 +544,29 @@ function ListFurnitureCard({ room, furniture, itemHtmlCache, loadingItemKeys, la
                 </div>
             )}
         </div>
+    );
+}
+
+/** 痕迹小标签：点一下变成“收起来？”，再点一下才真的收，避免误触。 */
+function TraceChip({ label, onClear }: { label: string; onClear: () => void }) {
+    const [confirming, setConfirming] = useState(false);
+    useEffect(() => {
+        if (!confirming) return;
+        const timer = setTimeout(() => setConfirming(false), 3000);
+        return () => clearTimeout(timer);
+    }, [confirming]);
+    return (
+        <button
+            type="button"
+            className="dw2-trace"
+            data-confirming={confirming ? "true" : undefined}
+            onClick={() => {
+                if (!confirming) { setConfirming(true); return; }
+                setConfirming(false);
+                onClear();
+            }}
+        >
+            {confirming ? "收起来？" : label}
+        </button>
     );
 }

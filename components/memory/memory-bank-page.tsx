@@ -1,7 +1,7 @@
 "use client";
 
 import { Component, useState, useEffect, useCallback, type CSSProperties, type ReactNode } from "react";
-import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, type LucideIcon } from "lucide-react";
+import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, type LucideIcon } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { MemoryTimeline } from "./memory-timeline";
 import { Toggle } from "@/components/ui/form";
@@ -45,7 +45,6 @@ const MEMORY_TOKEN_BUDGET_STEP: Record<MemoryBudgetKey, number> = {
     longTermTokenBudget: 1000,
 };
 const MANUAL_MEMORY_CONTENT_LIMIT = 3000;
-
 // 详情页时间线最多解析渲染的条数：全量历史可能有几万条，
 // 一次性解析+渲染会把 iOS Safari 的单页内存顶爆（灰屏杀页）
 const MEMORY_TIMELINE_ENTRY_CAP = 2000;
@@ -72,6 +71,25 @@ const SUMMARIZE_RANGE_OPTIONS: Array<{ value: SummarizeRange; label: string; des
     { value: 14, label: "最近 14 天" },
     { value: 30, label: "最近 30 天" },
     { value: "all", label: "全部历史" },
+];
+
+type MemorySourceKey = keyof NonNullable<MemoryConfig["shortTermAllowedSources"]>;
+
+/** 记忆来源开关：同时作用于短期上下文与长期总结 */
+const MEMORY_SOURCE_OPTIONS: Array<{ key: MemorySourceKey; label: string }> = [
+    { key: "chat", label: "私聊上下文" },
+    { key: "group_chat", label: "群聊上下文" },
+    { key: "moments", label: "朋友圈" },
+    { key: "checkphone", label: "查手机" },
+    { key: "diary", label: "手记便签" },
+    { key: "xiaohongshu", label: "小红书" },
+    { key: "interview_magazine", label: "在场访谈" },
+    { key: "cocreate", label: "共创" },
+    { key: "game", label: "内置小游戏" },
+    { key: "story", label: "剧情小剧场" },
+    { key: "vn", label: "漫卷" },
+    { key: "adventure", label: "地图冒险" },
+    { key: "custom_app", label: "自定义应用" },
 ];
 
 type MemoryEditorState = {
@@ -186,6 +204,32 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     const [memoryEditor, setMemoryEditor] = useState<MemoryEditorState | null>(null);
     const [savingMemory, setSavingMemory] = useState(false);
     const [summarizeRangeOpen, setSummarizeRangeOpen] = useState(false);
+    const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+    const [searchQuery, setSearchQuery] = useState("");
+    const [dateFilter, setDateFilter] = useState<"all" | "today" | "week" | "month">("all");
+
+    const matchesSearch = (text: string) => {
+        const q = searchQuery.trim().toLowerCase();
+        if (!q) return true;
+        return String(text || "").toLowerCase().includes(q);
+    };
+    const matchesDate = (iso: string) => {
+        if (dateFilter === "all") return true;
+        const t = Date.parse(String(iso || ""));
+        if (!Number.isFinite(t)) return true;
+        const now = new Date();
+        const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        if (dateFilter === "today") return t >= dayStart;
+        if (dateFilter === "week") return t >= dayStart - 6 * 86400000;
+        return t >= dayStart - 29 * 86400000;
+    };
+    const filterMemoryEntries = (list: MemoryEntry[]) => list.filter(entry =>
+        matchesSearch(entry.content) && matchesDate(entry.updatedAt || entry.createdAt));
+    const filterEvents = (list: NativeTimelineEntry[]) => list.filter(event =>
+        matchesSearch(event.content) && matchesDate(event.timestamp));
+
+    const disabledSourceCount = MEMORY_SOURCE_OPTIONS
+        .filter(source => (config.shortTermAllowedSources ?? {})[source.key] === false).length;
 
     // Resolve selected character object from ID
     const selectedChar = selectedCharId
@@ -648,6 +692,38 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     if (view === "detail" && selectedChar) {
         return (
             <div className="flex flex-col absolute inset-0 overflow-hidden" style={{ padding: "0 16px" }}>
+                {/* 搜索 + 按日期翻 */}
+                <div style={{ paddingTop: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+                    <input
+                        value={searchQuery}
+                        onChange={event => setSearchQuery(event.target.value)}
+                        placeholder="搜记忆：关键词、名字、原话"
+                        style={{
+                            width: "100%", borderRadius: 12, padding: "8px 12px", fontSize: 13,
+                            border: "1px solid rgba(127,127,127,0.28)", background: "rgba(127,127,127,0.10)",
+                            color: "inherit", outline: "none",
+                        }}
+                    />
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {([
+                            ["all", "全部"], ["today", "今天"], ["week", "本周"], ["month", "本月"],
+                        ] as const).map(([key, label]) => (
+                            <button
+                                key={key}
+                                type="button"
+                                onClick={() => setDateFilter(key)}
+                                style={{
+                                    borderRadius: 999, padding: "4px 12px", fontSize: 12,
+                                    border: "1px solid rgba(127,127,127,0.28)",
+                                    background: dateFilter === key ? "rgba(127,127,127,0.28)" : "transparent",
+                                    color: "inherit",
+                                }}
+                            >
+                                {label}
+                            </button>
+                        ))}
+                    </div>
+                </div>
                 {/* Content */}
                 <div className="memory-detail-scroll flex-1 overflow-y-auto flex flex-col gap-2 min-h-0">
                     <MemoryDetailBoundary>
@@ -659,7 +735,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         /* ── Short-term: card view ── */
                         <>
                             <MemoryTimeline
-                                events={shortTermEvents}
+                                events={filterEvents(shortTermEvents)}
                                 userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
                             />
                         </>
@@ -671,15 +747,15 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                             </p>
                         ) : (
                             <MemoryTimeline
-                                events={sharedEvents}
+                                events={filterEvents(sharedEvents)}
                                 userName={resolveUserIdentity(selectedCharId!)?.name || "用户"}
                             />
                         )
                     ) : activeTab === "core" ? (
-                        renderMemoryEntries("core", coreEntries, "暂无核心记忆。长期记忆累计到设定条数后会自动提炼，也可以手动新增。")
+                        renderMemoryEntries("core", filterMemoryEntries(coreEntries), "暂无核心记忆。长期记忆累计到设定条数后会自动提炼，也可以手动新增。")
                     ) : (
                         /* ── Long-term: Summarized Memories ── */
-                        renderMemoryEntries("long_term", longTermEntries, "暂无长期记忆。点击设置页的手动总结，或直接新增一条记忆。")
+                        renderMemoryEntries("long_term", filterMemoryEntries(longTermEntries), "暂无长期记忆。点击设置页的手动总结，或直接新增一条记忆。")
                     )}
                     </MemoryDetailBoundary>
                 </div>
@@ -816,7 +892,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                                 <MemorySettingsIcon icon={Zap} color={BINDING_ACCENTS.memory} />
                                 <div className="menu-label-group">
                                     <span className="menu-label">长期记忆手动总结</span>
-                                    <span className="menu-desc">将短期记忆整理为长期记忆</span>
+                                    <span className="menu-desc">将新产生的事件整理为长期记忆</span>
                                 </div>
                                 <div className="menu-right">
                                     <button
@@ -879,6 +955,61 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                     </>
                 )}
 
+                {/* Memory source filter — one entry row, full picker lives in a bottom sheet */}
+                <p className="menu-group-desc mx-2">记忆来源</p>
+                <div className="menu-group">
+                    <button type="button" className="menu-item" onClick={() => setSourcePickerOpen(true)}>
+                        <MemorySettingsIcon icon={Filter} color={BINDING_ACCENTS.memory} />
+                        <div className="menu-label-group">
+                            <span className="menu-label">记忆来源</span>
+                            <span className="menu-desc">选择哪些内容参与记忆</span>
+                        </div>
+                        <div className="menu-right">
+                            <span className="menu-desc mr-1">{disabledSourceCount === 0 ? "全部开启" : `已关闭 ${disabledSourceCount} 项`}</span>
+                            <ChevronRight size={16} />
+                        </div>
+                    </button>
+                </div>
+
+                {sourcePickerOpen ? (
+                    <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onClick={() => setSourcePickerOpen(false)}>
+                        <div className="modal-sheet memory-source-sheet" data-ui="modal-sheet" onClick={event => event.stopPropagation()}>
+                            <div className="modal-header" data-ui="modal-header">
+                                <span style={{ width: 28 }} />
+                                <h3 className="modal-title">记忆来源</h3>
+                                <button className="modal-header-btn modal-header-btn-muted" onClick={() => setSourcePickerOpen(false)}><X size={18} /></button>
+                            </div>
+                            <div className="modal-body modal-body-tight" data-ui="modal-body">
+                                <div className="memory-source-chips" style={{ "--chip-accent": BINDING_ACCENTS.memory } as CSSProperties}>
+                                    {MEMORY_SOURCE_OPTIONS.map(source => {
+                                        const allowed = config.shortTermAllowedSources ?? {};
+                                        const isChecked = allowed[source.key] !== false;
+                                        return (
+                                            <button
+                                                key={source.key}
+                                                type="button"
+                                                className="memory-source-chip"
+                                                data-off={isChecked ? undefined : ""}
+                                                aria-pressed={isChecked}
+                                                onClick={() => {
+                                                    const next = {
+                                                        ...config,
+                                                        shortTermAllowedSources: { ...allowed, [source.key]: !isChecked },
+                                                    };
+                                                    setConfig(next);
+                                                    saveMemoryConfig(next);
+                                                }}
+                                            >
+                                                {source.label}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                ) : null}
+
                 {/* Feature toggles */}
                 <p className="menu-group-desc mx-2">自动化</p>
                 <div className="menu-group">
@@ -886,7 +1017,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         <MemorySettingsIcon icon={Clock} color={BINDING_ACCENTS.memory} />
                         <div className="menu-label-group">
                             <span className="menu-label">长期记忆自动总结</span>
-                            <span className="menu-desc">每隔一定条数自动整理短期记忆为长期记忆</span>
+                            <span className="menu-desc">每隔一定条数自动将新事件整理为长期记忆</span>
                         </div>
                         <div className="menu-right">
                             <Toggle checked={config.autoSummarizeEnabled ?? true} onChange={(v) => {

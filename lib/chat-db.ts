@@ -35,11 +35,60 @@ const LS_MIGRATED_FLAG = "ai_phone_idb_migrated_v1";
  * Initialize IndexedDB and migrate data from localStorage if needed.
  * Returns the loaded data for the in-memory caches.
  */
-export async function initChatDb(): Promise<{
+export type ChatDbInitOptions = {
+    /**
+     * 每个会话最多读进内存的条数。聊天记录攒到几万条时，一次性全读会让
+     * 手机主线程长时间卡住、内存也顶到 WebView 上限；只读最近一段，
+     * 旧的仍完整留在 IndexedDB 里，需要时再按会话载入。
+     */
+    messageLimitPerSession?: number;
+};
+
+export type ChatDbInitResult = {
     messages: ChatMessage[];
     sessions: ChatSession[];
     contacts: ChatContact[];
-}> {
+    truncatedSessionIds?: string[];
+};
+
+function compareRawMessageTime(a: ChatMessage, b: ChatMessage): number {
+    const at = Date.parse(a.createdAt || "") || 0;
+    const bt = Date.parse(b.createdAt || "") || 0;
+    if (at !== bt) return at - bt;
+    const ao = Number.isFinite(a.order) ? Number(a.order) : null;
+    const bo = Number.isFinite(b.order) ? Number(b.order) : null;
+    if (ao !== null && bo === null) return -1;
+    if (ao === null && bo !== null) return 1;
+    if (ao !== null && bo !== null && ao !== bo) return ao - bo;
+    return String(a.id).localeCompare(String(b.id));
+}
+
+async function loadRecentWindow(limit: number): Promise<ChatDbInitResult> {
+    const [sessions, contacts] = await Promise.all([
+        chatDb.sessions.toArray(),
+        chatDb.contacts.toArray(),
+    ]);
+    const messages: ChatMessage[] = [];
+    const truncatedSessionIds: string[] = [];
+    for (const session of sessions) {
+        // 消息 id 是 msg_<毫秒时间戳>_<随机>，按主键倒序就是“最新在前”。
+        // 先用 reverse().limit() 只从 IndexedDB 取最近 limit+1 条，
+        // 避免把两万多条一次性读进内存（这正是聊天页卡死的根因）。
+        const rows = await chatDb.messages
+            .where("sessionId").equals(session.id)
+            .reverse()
+            .limit(limit + 1)
+            .toArray();
+        const truncated = rows.length > limit;
+        if (truncated) truncatedSessionIds.push(session.id);
+        rows.sort(compareRawMessageTime);
+        messages.push(...(truncated ? rows.slice(-limit) : rows));
+    }
+    console.log(`[ChatDB] Loaded recent window: ${messages.length} messages (limit ${limit}/session), ${truncatedSessionIds.length} sessions truncated, ${sessions.length} sessions, ${contacts.length} contacts`);
+    return { messages, sessions, contacts, truncatedSessionIds };
+}
+
+export async function initChatDb(options: ChatDbInitOptions = {}): Promise<ChatDbInitResult> {
     if (typeof window === "undefined") {
         return { messages: [], sessions: [], contacts: [] };
     }
@@ -61,6 +110,12 @@ export async function initChatDb(): Promise<{
                 (await chatDb.contacts.count());
             if (existingCount > 0) {
                 window.localStorage.setItem(LS_MIGRATED_FLAG, "1");
+                const earlyLimit = Number(options.messageLimitPerSession);
+                if (Number.isFinite(earlyLimit) && earlyLimit > 0) {
+                    const windowed = await loadRecentWindow(earlyLimit);
+                    console.log(`[ChatDB] Migration flag missing but IndexedDB has data; loaded recent window instead of everything`);
+                    return windowed;
+                }
                 const [messages, sessions, contacts] = await Promise.all([
                     chatDb.messages.toArray(),
                     chatDb.sessions.toArray(),
@@ -113,9 +168,13 @@ export async function initChatDb(): Promise<{
     }
 
     // Already migrated: load from IndexedDB (retry up to 3 times on failure)
+    const limit = Number(options.messageLimitPerSession);
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
+            if (Number.isFinite(limit) && limit > 0) {
+                return await loadRecentWindow(limit);
+            }
             const [messages, sessions, contacts] = await Promise.all([
                 chatDb.messages.toArray(),
                 chatDb.sessions.toArray(),
@@ -141,6 +200,14 @@ function safeParse<T>(raw: string | null): T[] {
 }
 
 // ── Async persistence helpers (fire-and-forget) ──
+
+export function dbLoadSessionMessages(sessionId: string): Promise<ChatMessage[]> {
+    return chatDb.messages.where("sessionId").equals(sessionId).toArray();
+}
+
+export function dbCountSessionMessages(sessionId: string): Promise<number> {
+    return chatDb.messages.where("sessionId").equals(sessionId).count();
+}
 
 export function dbPutMessage(msg: ChatMessage): void {
     chatDb.messages.put(msg).catch(err => console.warn("[ChatDB] put message failed:", err));

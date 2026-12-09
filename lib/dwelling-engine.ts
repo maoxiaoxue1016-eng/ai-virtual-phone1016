@@ -1,5 +1,6 @@
 import type { DwellingFurniture, DwellingLayout, DwellingMarker, DwellingPosition } from "./dwelling-storage";
 import { loadDwellingLayout } from "./dwelling-storage";
+import { DWELLING_PERIOD_LABELS, formatTracesForPrompt, getDwellingPeriod } from "./dwelling-traces";
 import type { ApiConfig, PresetConfig, RegexConfig, WorldBookConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
 import {
@@ -198,9 +199,12 @@ function extractJSON(text: string): unknown | null {
 
 // ── Format existing layout as compact context text ──
 
-export function formatDwellingContext(layout: DwellingLayout, updatedAt: string): string {
+export function formatDwellingContext(layout: DwellingLayout, updatedAt: string, characterId?: string): string {
     const ts = updatedAt.slice(0, 16).replace("T", " ");
     const lines = [`[房屋布局 ${ts} 更新]`];
+    const characterTimeZone = characterId ? loadCharacters().find(c => c.id === characterId)?.timeZone : undefined;
+    const period = getDwellingPeriod(new Date(), characterTimeZone);
+    lines.push(`[此刻] ${DWELLING_PERIOD_LABELS[period]}。房间里的光正随这个时段变化，说话时可以自然带上。`);
     for (const room of layout.rooms) {
         const parts: string[] = [];
         for (const f of room.furniture) {
@@ -212,6 +216,8 @@ export function formatDwellingContext(layout: DwellingLayout, updatedAt: string)
         }
         lines.push(`◆ ${room.name}\n  ${parts.join("\n  ")}`);
     }
+    const traceBlock = characterId ? formatTracesForPrompt(characterId, layout) : "";
+    if (traceBlock) lines.push("", traceBlock);
     return lines.join("\n");
 }
 
@@ -229,7 +235,7 @@ export async function generateDwellingLayout(
 
     // Load existing layout for context injection
     const oldCached = await loadDwellingLayout(characterId);
-    const dwellingContext = oldCached ? formatDwellingContext(oldCached.layout, oldCached.updatedAt) : undefined;
+    const dwellingContext = oldCached ? formatDwellingContext(oldCached.layout, oldCached.updatedAt, characterId) : undefined;
 
     // items mode requires existing layout
     if (mode === "items" && !oldCached) mode = "full";
@@ -337,7 +343,7 @@ export async function previewDwellingPromptPayload(
     if (!apiConfig) throw new Error("未找到可用的 API 配置");
     const character = loadCharacters().find(c => c.id === characterId);
     const cached = await loadDwellingLayout(characterId);
-    const dwellingContext = cached ? formatDwellingContext(cached.layout, cached.updatedAt) : undefined;
+    const dwellingContext = cached ? formatDwellingContext(cached.layout, cached.updatedAt, characterId) : undefined;
     const appTags = mode === "explore"
         ? ["dwelling", "explore"]
         : ["dwelling", mode === "items" ? "items" : "full"];

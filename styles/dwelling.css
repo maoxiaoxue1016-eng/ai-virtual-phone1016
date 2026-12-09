@@ -271,6 +271,43 @@
 .dw-tab-action:disabled { opacity: 0.35; cursor: default; }
 .dw-tab-action-danger { color: #c98a8e; border-color: rgba(180, 90, 95, 0.45); }
 
+/* ── 一键探索：批量进度条 ── */
+.dw-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 16px;
+  color: var(--dw-dim);
+  font-size: calc(11.5px*var(--app-text-scale,1));
+  letter-spacing: 1px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 16;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(10, 10, 13, 0.42);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+.dw-batch-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dw-batch-cancel {
+  background: transparent;
+  border: 1px solid var(--dw-line);
+  border-radius: 999px;
+  color: var(--dw-ink);
+  padding: 2px 10px;
+  font-size: calc(11px*var(--app-text-scale,1));
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.dw-batch-cancel:disabled { opacity: 0.4; cursor: default; }
+
 /* ══ Stage view（全屏铺底，玻璃栏浮在其上） ══ */
 .dw2-stage {
   position: absolute;
@@ -1050,4 +1087,102 @@
   color: #c98a8e;
   border-color: rgba(180, 90, 95, 0.55);
   background: rgba(180, 90, 95, 0.08);
+}
+
+/* ── 光：按时段叠层，不重画房间图 ───────────────────────── */
+.dw2-img { transition: filter 1.6s ease; }
+.dw2-ambient { transition: filter 1.6s ease; }
+
+.dw2-daylight {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 2;
+    transition: background 1.2s ease;
+}
+/* 窗口进来的那道光 */
+.dw2-daylight::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    mix-blend-mode: screen;
+    transition: background 1.2s ease, opacity 1.2s ease;
+}
+/* 夜里屋内的灯 */
+.dw2-daylight::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    mix-blend-mode: screen;
+    background: radial-gradient(42% 34% at 16% 76%, rgba(255, 174, 92, 0.34), rgba(255, 150, 70, 0.10) 55%, transparent 74%);
+    transition: opacity 1.4s ease;
+}
+
+.dw2-stage[data-period="dawn"] .dw2-img { filter: brightness(0.94) saturate(1.02) sepia(0.06); }
+.dw2-stage[data-period="day"] .dw2-img { filter: brightness(1.10) saturate(1.06) contrast(1.02); }
+.dw2-stage[data-period="dusk"] .dw2-img { filter: brightness(0.92) saturate(1.18) sepia(0.10); }
+.dw2-stage[data-period="night"] .dw2-img { filter: brightness(0.62) saturate(0.72) contrast(1.06); }
+
+.dw2-stage[data-period="dawn"] .dw2-ambient { filter: brightness(0.95) saturate(1.05); }
+.dw2-stage[data-period="day"] .dw2-ambient { filter: brightness(1.35) saturate(1.05); }
+.dw2-stage[data-period="dusk"] .dw2-ambient { filter: brightness(0.95) saturate(1.15); }
+.dw2-stage[data-period="night"] .dw2-ambient { filter: brightness(0.72) saturate(0.85); }
+
+.dw2-daylight[data-period="dawn"] {
+    background: linear-gradient(165deg, rgba(255, 186, 142, 0.30) 0%, rgba(255, 206, 178, 0.14) 38%, rgba(52, 40, 74, 0.30) 100%);
+}
+.dw2-daylight[data-period="dawn"]::before {
+    background: linear-gradient(115deg, rgba(255, 198, 152, 0.55) 0%, rgba(255, 170, 140, 0.18) 30%, transparent 62%);
+}
+.dw2-daylight[data-period="day"] {
+    background: radial-gradient(120% 85% at 74% 6%, rgba(255, 252, 238, 0.34) 0%, rgba(255, 255, 255, 0.10) 42%, rgba(28, 32, 46, 0.18) 100%);
+}
+.dw2-daylight[data-period="day"]::before {
+    background: linear-gradient(118deg, rgba(255, 250, 226, 0.62) 0%, rgba(255, 246, 214, 0.20) 26%, transparent 58%);
+}
+.dw2-daylight[data-period="dusk"] {
+    background: linear-gradient(158deg, rgba(255, 126, 74, 0.36) 0%, rgba(230, 104, 120, 0.20) 42%, rgba(32, 22, 48, 0.42) 100%);
+}
+.dw2-daylight[data-period="dusk"]::before {
+    background: linear-gradient(112deg, rgba(255, 152, 88, 0.62) 0%, rgba(255, 120, 96, 0.22) 30%, transparent 60%);
+}
+.dw2-daylight[data-period="dusk"]::after { opacity: 0.55; }
+.dw2-daylight[data-period="night"] {
+    background: linear-gradient(180deg, rgba(14, 24, 58, 0.55) 0%, rgba(8, 12, 30, 0.36) 45%, rgba(2, 3, 10, 0.68) 100%);
+}
+.dw2-daylight[data-period="night"]::before {
+    background: radial-gradient(72% 56% at 78% 12%, rgba(152, 184, 255, 0.34) 0%, rgba(120, 150, 230, 0.10) 45%, transparent 72%);
+}
+.dw2-daylight[data-period="night"]::after { opacity: 1; }
+
+/* ── 痕迹：房间里留下的小东西 ─────────────────────────────── */
+.dw2-traces {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0 0 10px;
+}
+.dw2-traces-label {
+    font-size: 10px;
+    letter-spacing: 0.18em;
+    opacity: 0.5;
+    margin-right: 2px;
+}
+.dw2-trace {
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 11px;
+    line-height: 1.2;
+    backdrop-filter: blur(6px);
+    transition: background 0.2s ease, border-color 0.2s ease;
+}
+.dw2-trace[data-confirming="true"] {
+    border-color: rgba(255, 110, 110, 0.7);
+    background: rgba(255, 90, 90, 0.18);
 }

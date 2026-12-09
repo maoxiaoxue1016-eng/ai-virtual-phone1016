@@ -1,0 +1,63 @@
+diff --git a/components/phone-settings-app.tsx b/components/phone-settings-app.tsx
+index b3ee07d..8f4c8ec 100644
+--- a/components/phone-settings-app.tsx
++++ b/components/phone-settings-app.tsx
+@@ -29,6 +29,7 @@ import { Toggle } from "./ui/form";
+ import { loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
+ import { loadKeepAlive, saveKeepAlive } from "@/lib/weixin-storage";
+ import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
++import { EXT_SETTINGS_MENU, isExtSettingsId, renderExtSettingsPage, type ExtSettingsPageId } from "@/components/ext/ext-settings-menu";
+ 
+ export const SettingsContext = createContext<{
+     setSubpageTitle: (title: string | null) => void;
+@@ -57,9 +58,10 @@ type SubPage =
+     | "toolbox"
+     | "agentComputer"
+     | "moderation"
+-    | "about";
++    | "about"
++    | ExtSettingsPageId;
+ 
+-const SETTINGS_MENU = [
++const AUTHOR_SETTINGS_MENU = [
+     { id: "api", icon: HardDrive, label: "API 设置", desc: "大模型接口", iconColor: BINDING_ACCENTS.api , glass: "api" },
+     { id: "voice", icon: Mic, label: "语音 API", desc: "语音合成", iconColor: BINDING_ACCENTS.voice , glass: "voice" },
+     { id: "imageGeneration", icon: Image, label: "图像生成 API", desc: "模型、参考图与提示词", iconColor: CONTENT_APP_ACCENTS.moments , glass: "image-generation" },
+@@ -76,6 +78,12 @@ const SETTINGS_MENU = [
+     { id: "about", icon: Info, label: "关于与声明", desc: "版本与协议", iconColor: BINDING_ACCENTS.memory , glass: "about" },
+ ] as const;
+ 
++// 外挂层设置项拼在作者原版后面
++const SETTINGS_MENU = [
++    ...AUTHOR_SETTINGS_MENU,
++    ...EXT_SETTINGS_MENU,
++] as const;
++
+ const realtimeIconStyle = {
+     "--icon-color": CONTENT_APP_ACCENTS.calendar,
+ } as CSSProperties;
+@@ -328,8 +336,11 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
+                 return <UserIdentitySettings />;
+             case "about":
+                 return <AboutDeclaration />;
+-            default:
++            default: {
++                const extPage = renderExtSettingsPage(currentPage, { onClose: handleBack, onNotice });
++                if (extPage) return extPage;
+                 return null;
++            }
+         }
+     };
+ 
+@@ -512,6 +523,11 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
+                                 </div>
+                             </div>
+                         </div>
++                        <CardGrid
++                            label="Extras"
++                            labelClassName="settings-menu-section-title"
++                            items={SETTINGS_MENU.filter(item => isExtSettingsId(item.id)).map(makeCardItem)}
++                        />
+                         <CardGrid
+                             label="User"
+                             labelClassName="settings-menu-section-title"

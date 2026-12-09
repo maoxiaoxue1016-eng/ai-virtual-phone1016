@@ -8,13 +8,14 @@ import { ChatRoom } from "./chat-room";
 import { MascotChatRoom } from "./mascot-chat-room";
 import { UserProfilePanel } from "./user-profile-panel";
 import { MessageCircle, Users, Aperture, UserRound } from "lucide-react";
-import { ChatSession, loadChatSessions, pushChatMessage, hydrateChatStorage } from "@/lib/chat-storage";
+import { ChatSession, loadChatSessions, pushChatMessage, hydrateChatStorage, isChatStorageHydrated } from "@/lib/chat-storage";
 import { notifyMascotPageContext } from "@/lib/mascot-events";
 import { loadCharacters } from "@/lib/character-storage";
-import { scopeSessionCSS } from "@/lib/css-scoper";
+import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { kvGet } from "@/lib/kv-db";
 import { formatXiaohongshuShareForPrompt, type ChatSharePayload } from "@/lib/chat-share";
 import { CHAT_OPEN_SESSION_EVENT, CHAT_OPEN_ADD_CONTACT_EVENT } from "@/lib/chat-notification-events";
+import { CHAT_SESSIONS_MERGED_EVENT, type ChatSessionsMergedDetail } from "@/lib/chat-session-merge";
 import { getMascotSettingsSnapshot } from "@/lib/mascot-settings";
 
 type TabKey = "messages" | "contacts" | "feeds" | "me";
@@ -38,11 +39,22 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     // Cache all visited sessions so their ChatRoom stays mounted (hidden)
     const [visitedSessions, setVisitedSessions] = useState<Map<string, ChatSession>>(new Map());
     const [dbReady, setDbReady] = useState(false);
+    const [dbFailed, setDbFailed] = useState(false);
+    const [dbAttempt, setDbAttempt] = useState(0);
     const [hideTabBar, setHideTabBar] = useState(false);
 
     // Hydrate IndexedDB → in-memory caches on mount
     useEffect(() => {
+        let cancelled = false;
+        setDbFailed(false);
         hydrateChatStorage().then(() => {
+            if (cancelled) return;
+            // 读取失败时 hydrate 会吞掉异常：必须自己确认真的读到了，
+            // 否则会把“读取失败”当成“本来就没有”，界面一片空白、还容易被误当成数据被清空。
+            if (!isChatStorageHydrated()) {
+                setDbFailed(true);
+                return;
+            }
             setDbReady(true);
             // Resolve initial session after hydration
             if (initialSessionId) {
@@ -50,7 +62,8 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                 if (s) setActiveSession(s);
             }
         });
-    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+        return () => { cancelled = true; };
+    }, [dbAttempt]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // React to external session navigation (e.g., incoming call acceptance)
     // Only fires when initialSessionId CHANGES after mount (mount case handled by hydration above)
@@ -88,6 +101,24 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         };
         window.addEventListener(CHAT_OPEN_SESSION_EVENT, handler);
         return () => window.removeEventListener(CHAT_OPEN_SESSION_EVENT, handler);
+    }, []);
+
+    // 重复会话被合并：被删会话的聊天室缓存一并卸载
+    useEffect(() => {
+        const handler = (e: Event) => {
+            const removed = (e as CustomEvent<ChatSessionsMergedDetail>).detail?.removedSessionIds;
+            if (!removed?.length) return;
+            const removedSet = new Set(removed);
+            setVisitedSessions(prev => {
+                if (![...prev.keys()].some(id => removedSet.has(id))) return prev;
+                const next = new Map(prev);
+                removedSet.forEach(id => next.delete(id));
+                return next;
+            });
+            setActiveSession(prev => (prev && removedSet.has(prev.id) ? null : prev));
+        };
+        window.addEventListener(CHAT_SESSIONS_MERGED_EVENT, handler);
+        return () => window.removeEventListener(CHAT_SESSIONS_MERGED_EVENT, handler);
     }, []);
 
     // 名片点击「加好友」：关会话、切联系人 tab，待添加角色经 prop 交给列表打开添加页
@@ -211,8 +242,36 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         return () => window.removeEventListener("chat-hide-tabbar", onHide);
     }, []);
 
-    // Wait for IndexedDB hydration before rendering
-    if (!dbReady) return null;
+    // Wait for IndexedDB hydration before rendering（给明确状态，别让用户对着白屏点）
+    if (!dbReady) {
+        return (
+            <div
+                className="chat-app absolute inset-0 flex flex-col overflow-hidden z-10"
+                style={{ display: "flex", alignItems: "center", justifyContent: "center", padding: "0 32px", textAlign: "center", color: "var(--c-text)" }}
+            >
+                {dbFailed ? (
+                    <div>
+                        <div style={{ fontSize: "calc(15px*var(--app-text-scale,1))", fontWeight: 700, marginBottom: 8 }}>聊天记录读取失败</div>
+                        <div style={{ fontSize: "calc(12px*var(--app-text-scale,1))", lineHeight: 1.8, opacity: 0.7, marginBottom: 16 }}>
+                            数据还在本机，只是这次没读出来。先点重试；还不行就彻底关掉 App 再打开。
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setDbAttempt((n) => n + 1)}
+                            style={{ padding: "9px 26px", borderRadius: 18, border: "1px solid rgba(127,127,127,0.35)", background: "rgba(127,127,127,0.12)", color: "inherit", fontSize: "calc(13px*var(--app-text-scale,1))", cursor: "pointer" }}
+                        >
+                            重试
+                        </button>
+                    </div>
+                ) : (
+                    <div>
+                        <div style={{ fontSize: "calc(13px*var(--app-text-scale,1))", opacity: 0.75 }}>正在读取聊天记录…</div>
+                        <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", opacity: 0.45, marginTop: 6 }}>记录多的时候要多等一会儿</div>
+                    </div>
+                )}
+            </div>
+        );
+    }
 
     return (
         <div
@@ -221,7 +280,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             {...(hideTabBar ? { "data-tabbar-hidden": "" } : {})}
         >
             {/* Chat app-level custom CSS (lower priority than per-session CSS) */}
-            {chatAppCSS && <style dangerouslySetInnerHTML={{ __html: scopeSessionCSS(chatAppCSS, ".chat-app") }} />}
+            {chatAppCSS && <SessionCustomCSS css={chatAppCSS} scope=".chat-app" />}
             {/* The Main Content Area */}
             <div className="chat-main-content relative flex-1 flex flex-col overflow-hidden" {...(activeSession || activeMascot ? { "data-covered-by-room": "" } : {})}>
                 {activeTab === "messages" && <ChatMessageList onCloseApp={onClose} activeSession={activeSession} onSelectSession={(session) => { setActiveMascot(false); setActiveSession(session); }} onSelectMascot={handleSelectMascot} />}
@@ -282,7 +341,19 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
             {/* Chat Rooms — all visited sessions stay mounted, only active one is visible */}
             {[...visitedSessions.values()].map(sess => (
                 <div key={sess.id} style={{ display: activeSession?.id === sess.id ? undefined : 'none' }} className="chat-room-layer absolute inset-0">
-                    <ChatRoom session={sess} onBack={() => setActiveSession(null)} />
+                    <ChatRoom
+                        session={sess}
+                        onBack={() => setActiveSession(null)}
+                        onDeleted={() => {
+                            // 会话已删除：把缓存的聊天室一并卸载，避免僵尸挂载
+                            setVisitedSessions(prev => {
+                                const next = new Map(prev);
+                                next.delete(sess.id);
+                                return next;
+                            });
+                            setActiveSession(null);
+                        }}
+                    />
                 </div>
             ))}
             {activeMascot && (

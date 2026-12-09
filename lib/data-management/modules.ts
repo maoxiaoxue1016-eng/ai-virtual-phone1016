@@ -10,13 +10,28 @@ const RESERVED_LOCAL_STORAGE_KEYS = [
   "ai_phone_settings_idb_migrated_v1",
 ];
 
+// Never put the credential used to reach the cloud inside that same cloud
+// backup. The run state is device-local bookkeeping and would also make every
+// backup change itself. Everything else in AiPhoneKvDB is caught by the
+// fallback source below, even when a feature forgot to register its key here.
+//
+// 本地导出的备份文件是另一回事：它就在用户自己手里，恢复时最需要的恰恰是这份
+// 连接信息（项目地址 + 密钥 + 专用项目标记）——没有它，导入备份后云服务显示
+// "未部署"，再粘 Access Token 又会走新建项目而连不回原来的桶。所以本地文件
+// 单独带上它（见 backup.ts 的 includeCloudCredentials），云端备份照旧不带。
+export const CLOUD_CREDENTIAL_KV_KEYS = ["ai_phone_cloud_backup_config_v1"];
+const KV_BACKUP_EXCLUDED_KEYS = [
+  ...CLOUD_CREDENTIAL_KV_KEYS,
+  "ai_phone_cloud_backup_state_v1",
+];
+
 // ⚠️ CONTRACT: this list is the single source of truth for BOTH the data
 // backup/import/clear system (data-management/backup.ts, idb.ts) AND the
 // character "local data library" tool (local-data-fs.ts). Any change to WHERE
 // data is stored (a new kv key, a moved key, a new IndexedDB store) MUST be
 // mirrored here in the same change — otherwise that data silently disappears
 // from backups and from the tool even though it is still physically in storage.
-export const DATA_MODULES: DataModuleDefinition[] = [
+const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
   {
     id: "chat",
     label: "聊天数据",
@@ -26,11 +41,31 @@ export const DATA_MODULES: DataModuleDefinition[] = [
     sources: [
       { type: "indexeddb", dbName: "AiPhoneChatDB", label: "聊天记录" },
       { type: "indexeddb", dbName: "AiPhoneMediaCacheDB", label: "聊天与工具媒体缓存" },
+      { type: "indexeddb", dbName: "AiPhoneQaDB", label: "答疑助手会话" },
       {
         type: "kv",
         label: "聊天设置与待处理状态",
-        keys: ["ai_phone_chat_settings_v1", "ai_phone_followup_schedules_v1", "ai_phone_timed_wake_schedules_v1"],
-        prefixes: ["chat-generating:", "pending_reply_", "ai_phone_chat_offline_turns:", "chat-offline-mode:"],
+        keys: [
+          "ai_phone_chat_settings_v1",
+          "ai_phone_followup_schedules_v1",
+          "ai_phone_timed_wake_schedules_v1",
+          "ai_phone_removed_contacts_v1",
+          "ai_phone_chat_status_region_v1",
+          "chat-screen-effect-rules",
+          "chat-screen-effect-builtins",
+          "chat_plugins_v3",
+          "chat_plugin_vars_v2",
+          "chat_plugin_fragments_v2",
+          "chat_plugin_errors_v1",
+        ],
+        prefixes: [
+          "chat-generating:",
+          "pending_reply_",
+          "ai_phone_chat_offline_turns:",
+          "chat-offline-mode:",
+          "chat-theater-mode:",
+          "chat_plugin_data_v1:",
+        ],
       },
       {
         type: "localStorage",
@@ -68,6 +103,14 @@ export const DATA_MODULES: DataModuleDefinition[] = [
           "weixin_bots_v1",
           "weixin_keepalive_v1",
           "weixin_cloud_sync_config_v1",
+          "ai_phone_agent_computer_cfg_v1",
+          "ai_phone_idle_reconnect_rules_v1",
+          "ai_phone_qa_feedback_v1",
+          "ai_phone_qa_github_v1",
+          "ai_phone_media_maintenance_config_v1",
+        ],
+        prefixes: [
+          "ai_phone_mcp_servers_v1_",
         ],
       },
       {
@@ -90,6 +133,7 @@ export const DATA_MODULES: DataModuleDefinition[] = [
         keys: [
           "ai_phone_characters_v1",
           "ai_phone_bg_items_v1",
+          "ai_phone_character_versions_v1",
         ],
       },
     ],
@@ -109,6 +153,8 @@ export const DATA_MODULES: DataModuleDefinition[] = [
         keys: [
           "ai_phone_icon_layout_v1",
           "ai_phone_icon_layout_v2",
+          "ai_phone_desktop_folders_v1",
+          "ai_phone_dock_layout_v1",
           "ai_phone_canvas_pan_v2",
           "ai_phone_widgets_v1",
           "ai_phone_diy_templates_v1",
@@ -122,6 +168,9 @@ export const DATA_MODULES: DataModuleDefinition[] = [
           "moments_signature",
           "ai_phone_sticker_packs_v1",
           "ai_phone_sticker_assign_v1",
+          "ai_phone_mascot_settings_v1",
+          "ai_phone_css_assets_v1",
+          "music-custom-bg-v1",
         ],
       },
     ],
@@ -228,8 +277,51 @@ export const DATA_MODULES: DataModuleDefinition[] = [
           "music-user-recent",
           "reading-import-diagnostic-v1",
           "reading_import_diag_v1",
+          "ai_phone_music_sync_v1",
+          "ai_phone_custom_apps_v1",
+          "ai_phone_custom_app_icon_styles_v1",
+          "ai_phone_custom_app_notifications_v1",
+          "ai_phone_custom_app_badges_v1",
+          "ai_phone_custom_app_tasks_v1",
+          "ai_phone_custom_app_world_activations_v1",
+          "ai_phone_custom_app_suggestions_v1",
+          "ai_phone_reality_bridge_rules_v1",
+          "ai_phone_reality_bridge_feed_v1",
+          "ai_phone_reality_bridge_settings_v1",
+          "ai_phone_reality_bridge_data_items_v1",
+          "ai_phone_reality_bridge_shortcut_actions_v1",
+          "ai_phone_reality_bridge_rule_runs_v1",
         ],
-        prefixes: ["music-search-cache:", "music-playlist-tracks-", "music-playlist-detail-"],
+        prefixes: [
+          "music-search-cache:",
+          "music-playlist-tracks-",
+          "music-playlist-detail-",
+          "ai_phone_custom_app_data_v1:",
+          "ai_phone_custom_app_timeline_v1:",
+        ],
+      },
+    ],
+  },
+  {
+    id: "resource_hub",
+    label: "资源集市",
+    description: "摊主钥匙（自己发布资源的所有权凭证）、昵称头像与集市设置",
+    variant: "teal",
+    sources: [
+      {
+        type: "kv",
+        label: "摊主身份与集市设置",
+        keys: [
+          // 钥匙丢了就再也管不了自己发过的资源，必须跟着备份走
+          "ai_phone_resource_hub_identity_v1",
+          "ai_phone_resource_hub_my_uploads_v1",
+          "ai_phone_resource_hub_profile_v1",
+          "ai_phone_resource_hub_upload_cfg_v1",
+          "ai_phone_resource_hub_source_v1",
+          "ai_phone_resource_hub_flowers_sent_v1",
+          "ai_phone_resource_hub_flowers_seen_v1",
+          "ai_phone_resource_hub_notice_v2",
+        ],
       },
     ],
   },
@@ -272,17 +364,39 @@ export const DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_black_market_user_id_v1",
           "ai_phone_black_market_scene_sessions_v1",
           "ai_phone_black_market_studio_drafts_v1",
+          "mixology_cabinet_v1",
+          "mixology_recipes_v1",
+          "mixology_sessions_v1",
+          "mixology_builtin_version_v1",
+          "mixology_profile_v1",
         ],
         prefixes: ["map_world_theme_", "map_adventure_summary_", "ai_phone_black_market_theater_events_"],
       },
     ],
   },
+];
+
+const ownedKvKeys = PRIMARY_DATA_MODULES.flatMap((module) => module.sources.flatMap((source) =>
+  source.type === "kv" ? (source.keys ?? []) : []));
+const ownedKvPrefixes = PRIMARY_DATA_MODULES.flatMap((module) => module.sources.flatMap((source) =>
+  source.type === "kv" ? (source.prefixes ?? []) : []));
+
+export const DATA_MODULES: DataModuleDefinition[] = [
+  ...PRIMARY_DATA_MODULES,
   {
     id: "cache",
-    label: "缓存与临时",
-    description: "浏览器遗留键、临时状态和未归类的小型缓存",
+    label: "缓存与未分类数据",
+    description: "浏览器遗留键、临时状态，以及尚未显式归类的键值数据",
     variant: "warning",
+    large: true,
     sources: [
+      {
+        type: "kv",
+        label: "未分类键值数据",
+        includeAll: true,
+        excludeKeys: [...ownedKvKeys, ...KV_BACKUP_EXCLUDED_KEYS],
+        excludePrefixes: ownedKvPrefixes,
+      },
       { type: "localStorage", label: "浏览器遗留缓存", includeAll: true, excludeKeys: RESERVED_LOCAL_STORAGE_KEYS },
     ],
   },

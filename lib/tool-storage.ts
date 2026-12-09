@@ -19,7 +19,7 @@ import {
     BUILTIN_PHONE_WORKFLOWS,
 } from "./builtin-phone-workflows";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { kvGet, kvKeysWithPrefix, kvSet, registerDynamicPrefix, registerKvMigration } from "./kv-db";
 
 const REST_TOOLS_KEY = "ai_phone_rest_tools_v1";
 const REST_TOOL_PACKAGES_KEY = "ai_phone_rest_tool_packages_v1";
@@ -31,6 +31,7 @@ registerKvMigration(REST_TOOL_PACKAGES_KEY);
 registerKvMigration(COMPOSITE_TOOLS_KEY);
 registerKvMigration(COMPOSITE_TOOL_PACKAGES_KEY);
 registerKvMigration(MCP_SERVERS_KEY);
+registerDynamicPrefix(`${MCP_SERVERS_KEY}_`);
 
 const LEGACY_AUTO_REST_PACKAGE_IDS = new Set([
     "rest_package_user_default",
@@ -315,19 +316,84 @@ export function createCompositeTool(name: string, packageId?: string): Composite
 
 // ── MCP Servers ───────────────────────────────
 
-export function loadMcpServers(): McpServerConfig[] {
+export function mcpServersStorageKey(characterId?: string): string {
+    return characterId ? `${MCP_SERVERS_KEY}_${characterId}` : MCP_SERVERS_KEY;
+}
+
+/** 角色是否拥有自己的 MCP 服务器列表（不继承全局）。 */
+export function hasOwnMcpServers(characterId: string): boolean {
+    if (typeof window === "undefined" || !characterId) return false;
+    try {
+        const raw = kvGet(mcpServersStorageKey(characterId));
+        if (raw === null) return false;
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+        return false;
+    }
+}
+
+/** 只读角色自己的 MCP 列表（不继承全局；给角色自己在聊天里管理用）。 */
+export function loadOwnMcpServers(characterId?: string): McpServerConfig[] {
     if (typeof window === "undefined") return [];
     try {
-        const raw = kvGet(MCP_SERVERS_KEY);
+        const raw = kvGet(mcpServersStorageKey(characterId));
         return raw ? JSON.parse(raw) : [];
     } catch {
         return [];
     }
 }
 
-export function saveMcpServers(servers: McpServerConfig[]): void {
+/** 根据服务器 id 反查归属：undefined = 全局；字符串 = 该角色自己的列表。 */
+export function findMcpServerOwner(serverId: string): string | undefined {
+    if (typeof window === "undefined" || !serverId) return undefined;
+    if (loadMcpServers().some(server => server.id === serverId)) return undefined;
+    const prefix = `${MCP_SERVERS_KEY}_`;
+    for (const key of kvKeysWithPrefix(prefix)) {
+        const characterId = key.slice(prefix.length);
+        if (!characterId) continue;
+        if (loadOwnMcpServers(characterId).some(server => server.id === serverId)) return characterId;
+    }
+    return undefined;
+}
+
+export function loadMcpServers(characterId?: string): McpServerConfig[] {
+    if (typeof window === "undefined") return [];
+    try {
+        const key = characterId && hasOwnMcpServers(characterId)
+            ? mcpServersStorageKey(characterId)
+            : MCP_SERVERS_KEY;
+        const raw = kvGet(key);
+        return raw ? JSON.parse(raw) : [];
+    } catch {
+        return [];
+    }
+}
+
+function normalizeMcpServerUrl(url: string): string {
+    return (url || "").trim().replace(/\/+$/, "").toLowerCase();
+}
+
+/** 角色实际可用的 MCP 服务器 = 角色自己的 + 全局的（按 id 与 URL 双重去重，自己的优先）。 */
+export function loadMcpServersForCharacter(characterId?: string): McpServerConfig[] {
+    if (!characterId) return loadMcpServers();
+    const own = loadMcpServers(characterId);
+    if (own.length === 0) return loadMcpServers();
+    const ownIds = new Set(own.map(s => s.id));
+    const ownUrls = new Set(own.map(s => normalizeMcpServerUrl(s.url)).filter(Boolean));
+    return [...own, ...loadMcpServers().filter(s => {
+        if (ownIds.has(s.id)) return false;
+        const url = normalizeMcpServerUrl(s.url);
+        return !url || !ownUrls.has(url);
+    })];
+}
+
+export function saveMcpServers(servers: McpServerConfig[], characterId?: string): void {
     if (typeof window === "undefined") return;
-    kvSet(MCP_SERVERS_KEY, JSON.stringify(servers));
+    const stamped = characterId
+        ? servers.map((server) => ({ ...server, characterId }))
+        : servers;
+    kvSet(mcpServersStorageKey(characterId), JSON.stringify(stamped));
 }
 
 export function createMcpServer(name: string, url: string): McpServerConfig {
@@ -360,7 +426,7 @@ export type EnabledTool = {
     mcpTools?: McpDiscoveredTool[];
 };
 
-export function getEnabledTools(appId?: string): EnabledTool[] {
+export function getEnabledTools(appId?: string, characterId?: string): EnabledTool[] {
     const tools: EnabledTool[] = [];
 
     const restTools = loadRestTools();
@@ -422,7 +488,7 @@ export function getEnabledTools(appId?: string): EnabledTool[] {
         });
     }
 
-    for (const s of loadMcpServers()) {
+    for (const s of loadMcpServersForCharacter(characterId)) {
         if (!s.enabled) continue;
         const discoveredCount = s.discoveredTools?.length || 0;
         tools.push({
@@ -486,8 +552,8 @@ export function getEnabledTools(appId?: string): EnabledTool[] {
     return tools;
 }
 
-export function findEnabledToolForSchema(name: string, appId?: string, macroContext?: ToolNameMacroContext): EnabledTool | undefined {
-    const direct = getEnabledTools(appId).find(t => toolNameMatches(t.name, name, macroContext));
+export function findEnabledToolForSchema(name: string, appId?: string, macroContext?: ToolNameMacroContext, characterId?: string): EnabledTool | undefined {
+    const direct = getEnabledTools(appId, characterId).find(t => toolNameMatches(t.name, name, macroContext));
     if (direct) return direct;
 
     const compositePackages = loadCompositeToolPackages().filter(pkg => pkg.enabled);
@@ -530,7 +596,7 @@ export function findEnabledToolForSchema(name: string, appId?: string, macroCont
         };
     }
 
-    for (const s of loadMcpServers()) {
+    for (const s of loadMcpServersForCharacter(characterId)) {
         if (!s.enabled || !s.discoveredTools) continue;
         const tool = s.discoveredTools.find(t => t.name === name);
         if (!tool) continue;

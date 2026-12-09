@@ -645,7 +645,7 @@
   left: 0;
   right: 0;
   z-index: 10;
-  padding: 10px 16px;
+  padding: 8px 16px max(8px, env(safe-area-inset-bottom, 0px));
   background: color-mix(in srgb, var(--c-input, var(--c-page-body-bg)) 55%, transparent);
   backdrop-filter: blur(20px) saturate(180%);
   -webkit-backdrop-filter: blur(20px) saturate(180%);
@@ -726,7 +726,7 @@
   display: flex;
   justify-content: center;
   gap: 32px;
-  padding: 10px 0 24px;
+  padding: 6px 0 0;
 }
 
 .chat-input-bar .chat-input-actions .ui-bare-btn {
@@ -1589,6 +1589,38 @@
   animation: chat-generated-image-spin 0.8s linear infinite;
 }
 
+/* 重新生成中的角标：状态落库在消息上（pending），滚走再回来角标还在 */
+.chat-generated-image-regen-wrap {
+  position: relative;
+}
+
+.chat-generated-image-regen-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: calc(10.8px*var(--app-text-scale,1));
+  line-height: 1;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.chat-generated-image-regen-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  animation: chat-generated-image-spin 0.8s linear infinite;
+}
+
 .chat-generated-image-retry-error,
 .feed-post-photo-retry-error {
   max-width: 240px;
@@ -1598,16 +1630,19 @@
   overflow-wrap: anywhere;
 }
 
+/* 文字描述占位块要铺满整行：三层默认都是收缩到内容宽（stack 的 flex-start、
+   row 的 inline-flex、描述块自己的 inline-block），描述短时灰底只包住那几个字，
+   一列帖子看下来宽窄参差。这里让 stack 与 row 都撑满，描述块在 JSX 里配 w-full。 */
 .feed-post-photo-retry-stack {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 6px;
   max-width: 100%;
 }
 
 .feed-post-photo-retry-row {
-  display: inline-flex;
+  display: flex;
   align-items: flex-end;
   gap: 8px;
   max-width: 100%;
@@ -1624,6 +1659,19 @@
   position: absolute;
   right: 8px;
   bottom: 8px;
+}
+
+/* 生图失败弹窗：一次性提示，关掉就没了，不在气泡下留红字 */
+.chat-generated-image-error-dialog {
+  width: 82%;
+  max-width: 320px;
+}
+
+.chat-generated-image-error-text {
+  color: var(--c-text);
+  font-size: calc(13px*var(--app-text-scale,1));
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .chat-generated-image-prompt-dialog,
@@ -1675,6 +1723,7 @@
   width: 100%;
 }
 
+.chat-generated-image-prompt-check,
 .feed-post-edit-check {
   display: flex;
   align-items: center;
@@ -1683,12 +1732,24 @@
   color: var(--c-text);
   font-size: calc(12px*var(--app-text-scale,1));
   cursor: pointer;
+  user-select: none;
 }
 
+.chat-generated-image-prompt-check input,
 .feed-post-edit-check input {
   width: 16px;
   height: 16px;
   accent-color: var(--c-icon-active);
+}
+
+.chat-generated-image-prompt-empty-hint {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--c-icon);
+  font-size: calc(12px*var(--app-text-scale,1));
+  user-select: none;
+  text-align: left;
 }
 
 @keyframes chat-generated-image-spin {
@@ -2019,6 +2080,19 @@
 
 /* ── Music Share Card (uses --c-music-* tokens) ── */
 
+/* 聊天里的音乐/文件卡片沿用聊天自己的配色。tokens.css 的全局月光暗色板是给
+   全屏播放器的，2026-08-09 提取全局变量后意外漏进聊天卡片（白字浅底看不清）；
+   这里按提取前的兜底值把聊天卡片锁回原样，音乐 App 不受影响。 */
+.chat-music-share-card,
+.chat-media-file-wrap,
+.chat-media-file-card {
+  /* 值 = 2026-07-09 首发版 tokens.css 的"龙井绿"浅色板（8/9 播放器改月光暗色板前的原样） */
+  --c-music-surface: rgba(255, 255, 255, 0.3);
+  --c-music-surface-solid: rgba(255, 255, 255, 0.55);
+  --c-music-text: #2b3d31;
+  --c-music-accent: #5b7b64;
+}
+
 .chat-music-share-card {
   width: 220px;
   border-radius: 16px;
@@ -2085,10 +2159,10 @@
 
 .chat-media-file-card {
   width: 220px;
-  border-radius: 0;
+  border-radius: 16px;
   overflow: hidden;
   background: var(--c-music-surface, rgba(255,255,255,0.06));
-  border: none;
+  border: 1px solid var(--c-music-surface-solid, rgba(255,255,255,0.12));
   backdrop-filter: blur(16px);
 }
 
@@ -2471,12 +2545,14 @@
   transform: scale(0.96);
 }
 
-.chat-thought-card .chat-html-inline {
+.chat-thought-card .chat-html-inline,
+.chat-status-bare .chat-html-inline {
   border-radius: 10px;
   box-shadow: none;
 }
 
-.chat-thought-card .chat-html-inline-frame {
+.chat-thought-card .chat-html-inline-frame,
+.chat-status-bare .chat-html-inline-frame {
   min-height: 100px;
   max-height: min(52vh, 420px);
 }
@@ -2501,6 +2577,27 @@
   aspect-ratio: 1 / 1.618;
   border: none;
   background: transparent;
+}
+
+/* ── Status bar area (bare: no sticky-note frame) ──
+   [状态栏] 的内容自己就是卡片（AI 直出的 HTML / 正则渲染的排版 / 自定义渲染代码），
+   这里只负责对齐到气泡左缘，不加任何背景、边框与标题。 */
+.chat-status-bare {
+  margin-left: 52px;
+  margin-top: -8px;
+  max-width: calc(100% - 64px);
+  animation: thoughtCardIn 0.3s ease-out;
+}
+
+/* 纯文字状态栏（没被正则/HTML 接管时）沿用折叠区原来的小字号，颜色跟随主题 */
+.chat-status-bare .chat-markdown {
+  font-size: calc(11.7px*var(--app-text-scale,1));
+  line-height: 1.7;
+}
+
+/* 状态栏和内心便利贴同时出现时，便利贴的负上边距会压到状态栏上，这里收回来 */
+.chat-status-bare + .chat-thought-card {
+  margin-top: 8px;
 }
 
 /* ── Inner monologue card (sticky-note style) ── */
@@ -3987,7 +4084,8 @@
   position: absolute;
   left: 12px;
   bottom: max(12px, env(safe-area-inset-bottom));
-  z-index: 45;
+  /* 高于顶栏(46)/底栏(35)，避免拖到顶部时被顶栏遮挡、无法继续拖动 */
+  z-index: 48;
   width: 56px;
   height: 56px;
   border-radius: 28px;
@@ -4012,7 +4110,8 @@
   position: absolute;
   left: 12px;
   bottom: max(12px, env(safe-area-inset-bottom));
-  z-index: 45;
+  /* 高于顶栏(46)/底栏(35)，拖到顶部时不被顶栏遮挡 */
+  z-index: 48;
   width: min(280px, calc(100% - 24px));
   border-radius: 14px;
   border: 1px solid #e2d5be;
@@ -4553,6 +4652,17 @@
   font-size: calc(9.9px*var(--app-text-scale,1));
   color: var(--reading-warm-ink-tertiary, #999);
 }
+.reading-settings-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.reading-settings-toggle-label {
+  font-size: calc(10.8px*var(--app-text-scale,1));
+  color: var(--reading-warm-ink, #111);
+  line-height: 1.5;
+}
 .reading-settings-prompt {
   display: flex;
   flex-direction: column;
@@ -4615,6 +4725,119 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
+}
+
+/* 阅读设置：选项卡片 */
+.reading-option-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.reading-option-grid--two {
+  grid-template-columns: 1fr;
+}
+.reading-option-grid--three {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+.reading-option-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--reading-warm-card-border, #f0e8da);
+  background: rgba(255, 255, 255, 0.55);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.reading-option-card.is-active {
+  border-color: var(--reading-warm-brown, #8a5a2b);
+  background: rgba(237, 227, 207, 0.4);
+  box-shadow: inset 0 0 0 1px rgba(138, 90, 43, 0.25);
+}
+.reading-option-card-label {
+  font-size: calc(11.7px*var(--app-text-scale,1));
+  font-weight: 600;
+  color: var(--reading-warm-ink, #111);
+}
+.reading-option-card-desc {
+  font-size: calc(9.9px*var(--app-text-scale,1));
+  line-height: 1.45;
+  color: var(--reading-warm-ink-tertiary, #999);
+}
+
+/* 阅读设置：批注重试次数步进器 */
+.reading-retry-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+}
+.reading-retry-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--reading-warm-card-border, #f0e8da);
+  background: rgba(255, 255, 255, 0.7);
+  color: var(--reading-warm-brown, #8a5a2b);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s, opacity 0.15s;
+}
+.reading-retry-btn:active:not(:disabled) {
+  background: rgba(237, 227, 207, 0.6);
+}
+.reading-retry-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.reading-retry-value {
+  min-width: 64px;
+  text-align: center;
+  font-size: calc(15.3px*var(--app-text-scale,1));
+  font-weight: 700;
+  color: var(--reading-warm-ink, #111);
+}
+.reading-retry-value em {
+  font-style: normal;
+  font-size: calc(9.9px*var(--app-text-scale,1));
+  font-weight: 400;
+  color: var(--reading-warm-ink-tertiary, #999);
+  margin-left: 2px;
+}
+
+/* 阅读设置：重置悬浮球位置 */
+.reading-reset-float-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--reading-warm-card-border, #f0e8da);
+  background: rgba(255, 255, 255, 0.7);
+  color: var(--reading-warm-brown, #8a5a2b);
+  font-size: calc(10.8px*var(--app-text-scale,1));
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.reading-reset-float-btn:active {
+  background: rgba(237, 227, 207, 0.6);
+}
+
+/* 滚动阅读模式 */
+.reading-scroll-content {
+  min-height: 100%;
+  padding: 6px 0 12px;
+  touch-action: pan-y;
+}
+.reading-scroll-block {
+  margin-bottom: 14px;
 }
 
 .chat-bilingual-prompt-dialog {
@@ -4883,6 +5106,105 @@
   width: 100%;
   padding: 0 18px 8px;
   flex-shrink: 0;
+}
+
+.call-text-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.call-text-input-row .call-text-input-shell {
+  flex: 1;
+  width: auto;
+}
+
+.call-regenerate-btn {
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(20, 20, 24, 0.34);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.call-regenerate-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+/* ── 左上角返回键（缩小通话为悬浮窗） ── */
+.call-back-btn {
+  position: absolute;
+  top: max(14px, env(safe-area-inset-top));
+  left: 14px;
+  z-index: 20;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.28);
+  color: #fff;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.call-back-btn:active {
+  background: rgba(0, 0, 0, 0.42);
+}
+
+/* ── 缩小后的悬浮通话窗口（左侧，仅背景+名字） ── */
+.call-mini-window {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 90;
+  width: 84px;
+  height: 112px;
+  padding: 0;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-radius: 14px;
+  overflow: hidden;
+  background-color: #1a1a2e;
+  background-size: cover;
+  background-position: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: flex-end;
+  cursor: pointer;
+}
+.call-mini-window-overlay {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.68), rgba(0, 0, 0, 0) 55%);
+}
+.call-mini-window-name {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  padding: 6px 6px;
+  color: #fff;
+  font-size: calc(11.7px * var(--app-text-scale, 1));
+  font-weight: 600;
+  text-align: center;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .call-keyboard-shift {
@@ -6117,10 +6439,12 @@
    .chat-msg-wrapper[data-consecutive] > .flex-col.items-center.shrink-0 { opacity: 0; pointer-events: none; }
 */
 
-/* ── In-call volume control (top-right, self-positioned, glass) ── */
+/* ── In-call volume control (top-left, self-positioned, glass) ──
+   往下让出一截给左上角的缩小/返回键（.call-back-btn 占了同样的左上角位），
+   避免两者在通话界面里重叠。 */
 .call-volume {
   position: absolute;
-  top: calc(env(safe-area-inset-top, 0px) + 12px);
+  top: calc(max(14px, env(safe-area-inset-top, 0px)) + 46px);
   left: 12px;
   z-index: 40;
   display: flex;
@@ -6459,6 +6783,17 @@
   margin-bottom: 12px;
   font-size: calc(12px * var(--app-text-scale, 1));
   color: var(--c-danger, #e5484d);
+}
+
+/* ── 底层调用日志：「查看原始」按钮 + 思维链 / 真实原始响应 ── */
+.api-log-reasoning {
+  padding: 8px;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.4;
+  background: rgba(255,149,0,0.12);
+  border-left: 3px solid var(--c-warning);
 }
 
 /* ── 全屏特效设置弹窗（底部全宽弹层）── */
@@ -6824,4 +7159,278 @@
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+/* ── 流式生成预览 ──
+   开启「流式生成」后，线上/线下、单聊/群聊回复在生成过程中实时显示。
+   预览气泡复用普通气泡底色，末尾带闪烁光标提示仍在生成。 */
+.chat-stream-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  opacity: 0.92;
+}
+
+.chat-stream-bubble {
+  position: relative;
+  background: var(--c-bubble-other, #FFFFFF);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+/* 流式预览正文：轻量渲染，避免每帧 markdown/双语解析导致闪烁卡顿。
+   保留换行与基础间距观感，与正式气泡（BilingualTextBlock）视觉接近。 */
+.chat-stream-text {
+  font-size: calc(14px * var(--app-text-scale, 1));
+  line-height: 1.7;
+  color: var(--c-text-title, var(--c-text));
+  overflow-wrap: break-word;
+}
+
+.chat-stream-bubble .chat-stream-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: currentColor;
+  animation: chat-stream-cursor-blink 1s steps(2, start) infinite;
+}
+
+@keyframes chat-stream-cursor-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* 线下模式生成中的实时正文预览：比普通文案稍浅，区分「未落库」 */
+.chat-offline-stream-preview {
+  margin-top: 8px;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--c-input, rgba(0, 0, 0, 0.04));
+  color: var(--c-text, inherit);
+  text-align: left;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.chat-offline-stream-preview .chat-stream-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: currentColor;
+  animation: chat-stream-cursor-blink 1s steps(2, start) infinite;
+}
+
+/* ── 完整过程卡片：想法 / 调用 / 结果，默认折叠，点开看全量 ── */
+.chat-trace-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+}
+.chat-trace-avatar-spacer {
+  width: 40px;
+  flex: 0 0 40px;
+}
+.chat-trace {
+  flex: 0 1 70%;
+  max-width: 70%;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--c-border, var(--c-icon)) 70%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--c-bubble-other, var(--c-card-bg)) 90%, transparent);
+  color: var(--c-text);
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  line-height: 1.5;
+}
+.chat-trace-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 0;
+  background: none;
+  color: var(--c-icon);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+.chat-trace-head:active { opacity: 0.65; }
+.chat-trace-title {
+  color: var(--c-text-title, var(--c-text));
+  font-weight: 600;
+  white-space: nowrap;
+}
+.chat-trace-sender {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--c-muted, var(--c-icon));
+  font-size: calc(11px * var(--app-text-scale, 1));
+}
+.chat-trace-sub {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--c-muted, var(--c-icon));
+  font-size: calc(10.5px * var(--app-text-scale, 1));
+  white-space: nowrap;
+}
+.chat-trace-live-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--c-icon-active, var(--c-success));
+  animation: chat-trace-pulse 1.1s ease-in-out infinite;
+}
+@keyframes chat-trace-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+.chat-trace-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 0 10px 10px;
+}
+.chat-trace-step {
+  min-width: 0;
+  padding-left: 8px;
+  border-left: 2px solid color-mix(in srgb, var(--c-icon) 28%, transparent);
+}
+.chat-trace-step[data-kind="thought"] {
+  border-left-color: color-mix(in srgb, var(--c-icon-violet, var(--c-icon)) 60%, transparent);
+}
+.chat-trace-step[data-kind="call"] {
+  border-left-color: color-mix(in srgb, var(--c-icon-blue, var(--c-icon)) 65%, transparent);
+}
+.chat-trace-step[data-kind="result"] {
+  border-left-color: color-mix(in srgb, var(--c-success, var(--c-icon)) 60%, transparent);
+}
+.chat-trace-step[data-kind="thought"]:not(.is-open) .chat-trace-step-body {
+  max-height: 2.9em;
+}
+.chat-trace-step-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.chat-trace-step-icon {
+  flex: 0 0 auto;
+  opacity: 0.85;
+}
+.chat-trace-step-icon.is-good { color: var(--c-success, #2f9e44); }
+.chat-trace-step-icon.is-bad { color: var(--c-danger, #e5484d); }
+.chat-trace-step-kind {
+  flex: 0 0 auto;
+  color: var(--c-muted, var(--c-icon));
+  font-size: calc(10px * var(--app-text-scale, 1));
+}
+.chat-trace-step-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--c-text-title, var(--c-text));
+  font-weight: 500;
+}
+.chat-trace-step-body {
+  margin-top: 4px;
+  max-height: 110px;
+  overflow: hidden;
+  padding: 6px 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--c-text) 5%, transparent);
+  color: var(--c-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.chat-trace-step.is-open .chat-trace-step-body {
+  max-height: none;
+  overflow: visible;
+}
+.chat-trace-step-more {
+  display: block;
+  margin-top: 3px;
+  color: var(--c-muted, var(--c-icon));
+  font-size: calc(10px * var(--app-text-scale, 1));
+  cursor: pointer;
+}
+
+
+/* ── 线下邀请卡 ─────────────────────────────────────────── */
+.chat-offline-invite {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: calc(112px + env(safe-area-inset-bottom, 0px));
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 14px;
+  border: 0.5px solid var(--c-input-border);
+  background: color-mix(in srgb, var(--c-card) 90%, transparent);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+}
+.chat-offline-invite-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.chat-offline-invite-text strong {
+  font-size: calc(13px * var(--app-text-scale, 1));
+  font-weight: 600;
+  color: var(--c-text-title, var(--c-text));
+}
+.chat-offline-invite-text span {
+  font-size: calc(11.5px * var(--app-text-scale, 1));
+  opacity: 0.62;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-offline-invite-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.chat-offline-invite-btn {
+  appearance: none;
+  border-radius: 999px;
+  border: 0.5px solid var(--c-input-border);
+  background: transparent;
+  color: var(--c-text);
+  font-size: calc(12px * var(--app-text-scale, 1));
+  padding: 6px 14px;
+  line-height: 1.2;
+}
+.chat-offline-invite-btn[data-kind="accept"] {
+  border-color: transparent;
+  background: var(--c-accent, #4c8dff);
+  color: #fff;
+  font-weight: 600;
 }

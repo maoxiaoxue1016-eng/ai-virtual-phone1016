@@ -22,6 +22,18 @@ function resolveDistDir() {
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   typedRoutes: true,
+  env: {
+    // 构建时间：关于页会显示，用来确认手机打开的是不是最新页面。
+    NEXT_PUBLIC_BUILD_STAMP: new Date().toLocaleString("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }),
+  },
   outputFileTracingRoot: projectRoot,
   distDir: resolveDistDir(),
   eslint: {

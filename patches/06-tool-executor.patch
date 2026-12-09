@@ -1,0 +1,38 @@
+diff --git a/lib/tool-executor.ts b/lib/tool-executor.ts
+index dd6f38c..ca2d2bc 100644
+--- a/lib/tool-executor.ts
++++ b/lib/tool-executor.ts
+@@ -1,3 +1,10 @@
++import { executeExtBrowserTool, isExtBrowserToolName } from "@/lib/ext/browser-tools";
++import { executeExtBleTool, isExtBleToolName } from "@/lib/ext/ble-tools";
++import { executeExtWorkshopTool, isExtWorkshopToolName } from "@/lib/ext/workshop-tools";
++import { executeExtPhoneControlTool, executeExtPhoneFilesTool, isExtPhoneControlToolName, isExtPhoneFilesToolName } from "@/lib/ext/device-tools";
++import { executeExtCodexCreatorTool, isExtCodexCreatorToolName } from "@/lib/ext/codex-creator-tools";
++import { executeExtLocalCodeTool, isExtLocalCodeToolName } from "@/lib/ext/local-code-tools";
++import { executeSelfWakeTool } from "@/lib/autonomous-engine/timed-wake";
+ import type {
+     CompositeToolConfig,
+     CompositeToolPackageConfig,
+@@ -482,6 +489,22 @@ async function executeSingleToolCall(
+     const nameMacroContext = buildToolNameMacroContext(context);
+ 
+     const tryInternal = async () => {
++        // 外挂层：内置浏览器（角色自己操作真实网页 / 发小红书）
++        if (isExtBrowserToolName(call.name)) return executeExtBrowserTool(call, context);
++        // 外挂层：含羞抱春（蓝牙直连）
++        if (isExtBleToolName(call.name)) return executeExtBleTool(call, context);
++        // 外挂层：创作工坊（把角色卡 / 世界书 / 预设 / 正则 / CSS 交给角色自己）
++        if (isExtWorkshopToolName(call.name)) return executeExtWorkshopTool(call, context);
++        // 外挂层：手机控制（无障碍看屏幕/点击/滑动）
++        if (isExtPhoneControlToolName(call.name)) return executeExtPhoneControlTool(call, context);
++        // 外挂层：文件与终端（真实存文件、跑命令）
++        if (isExtPhoneFilesToolName(call.name)) return executeExtPhoneFilesTool(call, context);
++        // 外挂层：Codex 创作（角色自己写 HTML 小程序进应用市场）
++        if (isExtCodexCreatorToolName(call.name)) return executeExtCodexCreatorTool(call, context);
++        // 外挂层：本地代码执行（角色写的 JS 在手机上真跑）
++        if (isExtLocalCodeToolName(call.name)) return executeExtLocalCodeTool(call, context);
++        // 外挂层：定时醒来（角色给自己排到点做事）
++        if (call.name === "定时醒来" || call.name === "自己定时醒来") return executeSelfWakeTool(call, context);
+         const internalResult = await executeInternalTool(call, context);
+         return internalResult ? normalizeInternalToolResult(internalResult) : null;
+     };

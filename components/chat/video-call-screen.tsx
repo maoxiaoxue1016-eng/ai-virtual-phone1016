@@ -2,22 +2,26 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { ChatSession, ChatMessage, loadChatMessages, pushChatMessage, getLatestCharacterStateValues } from "@/lib/chat-storage";
+import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
 import { parseAIResponse } from "@/lib/rich-message-parser";
 import { generateChatCompletion, flattenCompletionResult } from "@/lib/chat-engine";
 import { resolveUserIdentity } from "@/lib/settings-storage";
 import { cancelFollowUp } from "@/lib/follow-up-service";
-import { createSTTSession, type STTSession } from "@/lib/stt-service";
-import { resolveVoiceConfig, synthesizeSpeech, playAudioBlob } from "@/lib/tts-service";
+import { createCallSTTSession, hasSpeechRecognition, type STTSession } from "@/lib/stt-service";
+import { resolveVoiceConfig, synthesizeSpeech, playAudioBlob, playAudioBlobViaMediaElement, setCallAudioSessionActive } from "@/lib/tts-service";
+import { isCallRecordingSupported, resolveCloudSttConfig } from "@/lib/stt-cloud";
+import { useHoldToTalk } from "./use-hold-to-talk";
 import { suspendKeepAliveForCall, resumeKeepAliveAfterCall } from "@/lib/use-weixin-bridge";
 import { BilingualTextBlock } from "./message-bubble";
 import { splitBilingualText } from "@/lib/bilingual-text";
 import type { Character } from "@/lib/character-types";
 import { useCallKeyboardOffsetStyle } from "./use-call-keyboard-offset";
 import { CallSttWarningDialog, hideCallSttWarningPermanently, isCallSttWarningHidden } from "./call-stt-warning-dialog";
-import { isAndroidBrowser } from "./voice-input-platform";
+import { isAndroidBrowser, isIOSDevice } from "./voice-input-platform";
 import { CallVolumeControl } from "./call-volume-control";
+import { startIncomingCallVibration } from "@/lib/call-vibration";
 
 // ── Types ───────────────────────────────────────────
 
@@ -41,6 +45,12 @@ type VideoCallScreenProps = {
     onEnd: () => void;
     onConnect?: () => void;
     initiator?: "user" | "character";
+    /** 通话是否处于缩小的悬浮窗状态：暂停麦克风监听/计时/语音播放，仅显示背景+名字 */
+    minimized?: boolean;
+    /** 点击左上角返回键：请求缩小为悬浮窗（通话逻辑冻结，不挂断） */
+    onMinimize?: () => void;
+    /** 点击悬浮窗：请求恢复为全屏通话界面 */
+    onRestore?: () => void;
 };
 
 function stripBilingualForSpeech(text: string): string {
@@ -52,9 +62,19 @@ function stripBilingualForSpeech(text: string): string {
 
 // ── Component ───────────────────────────────────────
 
-export function VideoCallScreen({ session, character, onEnd, onConnect, initiator = "user" }: VideoCallScreenProps) {
-    const androidTextInputOnlyRef = useRef(isAndroidBrowser());
+export function VideoCallScreen({ session, character, onEnd, onConnect, initiator = "user", minimized = false, onMinimize, onRestore }: VideoCallScreenProps) {
+    // 同 voice-call-screen：iOS 保留 Web Speech 免提 + Web Audio 播放；
+    // 其余设备改按住说话 + 云端转写，播放走媒体元素。没配识别时回落旧行为。
+    const iosDeviceRef = useRef(isIOSDevice());
+    const iosDevice = iosDeviceRef.current;
+    const browserSpeechSupportedRef = useRef(hasSpeechRecognition());
+    const holdToTalkRef = useRef(
+        !iosDeviceRef.current && isCallRecordingSupported() && resolveCloudSttConfig(session.contactId) !== null,
+    );
+    const holdToTalk = holdToTalkRef.current;
+    const androidTextInputOnlyRef = useRef(isAndroidBrowser() && !holdToTalkRef.current && !browserSpeechSupportedRef.current);
     const androidTextInputOnly = androidTextInputOnlyRef.current;
+    const playCallAudio = iosDevice ? playAudioBlob : playAudioBlobViaMediaElement;
     const keyboardOffsetStyle = useCallKeyboardOffsetStyle();
     const [callState, setCallState] = useState<CallState>("CONNECTING");
     const hasConnectedRef = useRef(false);
@@ -77,6 +97,8 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
     const timerRef = useRef<NodeJS.Timeout | null>(null);
     const subtitlesScrollRef = useRef<HTMLDivElement | null>(null);
     const callStartRef = useRef<number>(0);
+    const pausedAtRef = useRef<number | null>(null);
+    const minimizedRef = useRef(false);
     const stateRef = useRef<string>("CONNECTING");
     const interimTextRef = useRef<string>("");
     const sttWarningShownRef = useRef(false);
@@ -90,6 +112,23 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
     const userAvatarRef = useRef<string | null>(_initUi?.avatarUrl || null);
 
     useEffect(() => { stateRef.current = callState; }, [callState]);
+    useEffect(() => { minimizedRef.current = minimized; }, [minimized]);
+
+    // 缩小为悬浮窗：冻结通话——停止监听、打断在播放的语音（摄像头继续保留，方便恢复时不用重新申请权限）
+    useEffect(() => {
+        if (!minimized) return;
+        if (sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
+        setInterimText("");
+        if (audioAbortRef.current) { audioAbortRef.current(); audioAbortRef.current = null; }
+        if (window.speechSynthesis) window.speechSynthesis.cancel();
+    }, [minimized]);
+
+    // 来电等待接听：循环振动（开关在聊天主页，iOS 网页不支持自动无效果）
+    useEffect(() => {
+        if (initiator !== "character" || callState !== "CONNECTING") return;
+        const stop = startIncomingCallVibration();
+        return stop;
+    }, [initiator, callState]);
 
     // Pause WeChat keep-alive while the call holds the mic/audio; restore on exit.
     useEffect(() => {
@@ -249,12 +288,24 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
         if (callState === "CONNECTING" || callState === "ENDED") return;
         if (!callStartRef.current) callStartRef.current = Date.now();
 
+        // 缩小为悬浮窗：冻结计时显示，不再推进
+        if (minimized) {
+            if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+            if (pausedAtRef.current === null) pausedAtRef.current = Date.now();
+            return;
+        }
+        // 从悬浮窗恢复：把冻结期间流逝的时间补回起点，避免时长跳变
+        if (pausedAtRef.current !== null) {
+            callStartRef.current += Date.now() - pausedAtRef.current;
+            pausedAtRef.current = null;
+        }
+
         timerRef.current = setInterval(() => {
             setCallDuration(Math.floor((Date.now() - callStartRef.current) / 1000));
         }, 1000);
 
         return () => { if (timerRef.current) clearInterval(timerRef.current); };
-    }, [callState]);
+    }, [callState, minimized]);
 
     // ── Connecting animation ─────────────────────────
 
@@ -327,6 +378,11 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
 
         const { parts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(aiResponseText, previousState);
 
+        // 自定义状态栏渲染戳：不盖的话 custom 模式下 [状态栏] 原文按 markdown 渲染，看着像掉格式
+        const statusRegionMode = statusPanel && isCustomStatusRegionActive(getStatusRegionConfig(session.id))
+            ? ("custom" as const)
+            : undefined;
+
         // Filter out non-chat action types
         const chatParts = parts.filter(p =>
             !p.mediaType || !["voice_call", "video_call", "poke", "accept_red_packet", "decline_red_packet", "accept_transfer", "decline_transfer", "accept_payment_request", "decline_payment_request"].includes(p.mediaType)
@@ -336,6 +392,7 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
             const aiMsg = pushChatMessage({
                 sessionId: session.id, role: "assistant", content: "",
                 statusPanel,
+                statusRegionMode,
                 innerMonologue, stateValues: stateValues.length > 0 ? stateValues : undefined,
                 freshStateValues,
             });
@@ -347,6 +404,7 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
                     mediaType: part.mediaType,
                     mediaData: part.mediaData,
                     statusPanel: idx === 0 && statusPanel ? statusPanel : undefined,
+                    statusRegionMode: idx === 0 && statusPanel ? statusRegionMode : undefined,
                     innerMonologue: idx === 0 && innerMonologue ? innerMonologue : undefined,
                     stateValues: idx === 0 && stateValues.length > 0 ? stateValues : undefined,
                     freshStateValues: idx === 0 ? freshStateValues : undefined,
@@ -388,6 +446,13 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
             if (!displayText) { setCallState("IDLE"); return; }
 
             setSubtitles(prev => [...prev, { id: `ai-${Date.now()}`, role: "assistant", text: displayText }]);
+
+            // 缩小为悬浮窗期间收到的回复：只静默记录文字，不播放语音
+            if (minimizedRef.current) {
+                setCallState("IDLE");
+                return;
+            }
+
             setCallState("AI_SPEAKING");
 
             const voiceConfig = resolveVoiceConfig(session.contactId);
@@ -396,7 +461,7 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
                     const audioBlob = await synthesizeSpeech(speechText, voiceConfig);
                     if (stateRef.current === "ENDED") return;
                     if (audioBlob && !isSpeakerMutedRef.current) {
-                        const { promise, abort } = playAudioBlob(audioBlob);
+                        const { promise, abort } = playCallAudio(audioBlob);
                         audioAbortRef.current = abort;
                         await promise;
                         audioAbortRef.current = null;
@@ -411,11 +476,12 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
                 setCallState("IDLE");
             }
         }
-    }, [session, processAIResponse, captureCameraFrame]);
+    }, [session, processAIResponse, captureCameraFrame, playCallAudio]);
 
     // ── Auto-listen ────────────────────────────────
 
     const startListening = useCallback(() => {
+        if (holdToTalk) return; // 按住说话模式不用 Web Speech 自动监听
         if (androidTextInputOnly) {
             setInputMode("text");
             return;
@@ -423,7 +489,7 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
         if (sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
         setInterimText(""); interimTextRef.current = "";
 
-        const stt = createSTTSession({
+        const stt = createCallSTTSession({
             onInterim: (text) => {
                 setInterimText(text); interimTextRef.current = text;
                 if (stateRef.current === "IDLE") setCallState("USER_SPEAKING");
@@ -461,20 +527,21 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
             sttRef.current = null;
             showSttCompatibilityWarning();
         }
-    }, [androidTextInputOnly, runConversationTurn, session.contactId, showSttCompatibilityWarning]);
+    }, [androidTextInputOnly, holdToTalk, runConversationTurn, session.contactId, showSttCompatibilityWarning]);
 
     useEffect(() => {
+        if (holdToTalk) return; // 按住说话模式无自动监听
         if (inputMode === "text" && sttRef.current) {
             sttRef.current.abort();
             sttRef.current = null;
             setInterimText("");
         }
-        if (!androidTextInputOnly && inputMode === "voice" && callState === "IDLE" && !isMuted) {
-            const timer = setTimeout(() => { if (stateRef.current === "IDLE") startListening(); }, 500);
+        if (!androidTextInputOnly && inputMode === "voice" && callState === "IDLE" && !isMuted && !minimized) {
+            const timer = setTimeout(() => { if (stateRef.current === "IDLE" && !minimizedRef.current) startListening(); }, 500);
             return () => clearTimeout(timer);
         }
         if (isMuted && sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
-    }, [androidTextInputOnly, callState, isMuted, inputMode, startListening]);
+    }, [androidTextInputOnly, holdToTalk, callState, isMuted, inputMode, minimized, startListening]);
 
     const handleInputModeToggle = useCallback(() => {
         if (androidTextInputOnly) {
@@ -502,6 +569,32 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
         runConversationTurn(text);
     }, [typedText, callState, runConversationTurn]);
 
+    // 输入框左侧的"重回"键：不发送新内容，直接让对方基于当前上下文重新回复一次
+    const handleRegenerate = useCallback(() => {
+        if (callState !== "IDLE") return;
+        if (sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
+        runConversationTurn();
+    }, [callState, runConversationTurn]);
+
+    // 按住说话（非 iOS）：按下录音，松开转写后走对话轮
+    const holdInput = useHoldToTalk({
+        characterId: session.contactId,
+        canStart: () => stateRef.current === "IDLE",
+        onRecordingStart: () => {
+            setInterimText("");
+            if (stateRef.current === "IDLE") setCallState("USER_SPEAKING");
+        },
+        onTranscribeStart: () => {
+            if (stateRef.current === "USER_SPEAKING") setCallState("PROCESSING");
+        },
+        onTranscript: (text) => { void runConversationTurn(text); },
+        onError: () => {
+            if (stateRef.current === "USER_SPEAKING" || stateRef.current === "PROCESSING") {
+                setCallState("IDLE");
+            }
+        },
+    });
+
     // ── Hangup ──────────────────────────────────────
 
     const handleHangup = useCallback(() => {
@@ -520,11 +613,53 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
         setTimeout(() => onEnd(), 1500);
     }, [session.id, callDuration, onEnd, stopCameraStream]);
 
+    // 通话音频会话 + 卸载兜底：不经挂断键退出时释放识别与在途播放，
+    // 防止识别自动重启循环在后台无限自我重启、麦克风永不归还（详见 voice-call-screen）。
+    useEffect(() => {
+        setCallAudioSessionActive(true);
+        return () => {
+            stateRef.current = "ENDED";
+            if (sttRef.current) { sttRef.current.abort(); sttRef.current = null; }
+            if (audioAbortRef.current) { audioAbortRef.current(); audioAbortRef.current = null; }
+            setCallAudioSessionActive(false);
+        };
+    }, []);
+
     // ── Render ──────────────────────────────────────
+
+    if (minimized) {
+        return (
+            <button
+                type="button"
+                className="call-mini-window"
+                style={{ backgroundImage: `url(${bgImageResolved || character.avatar || ""})` }}
+                onClick={onRestore}
+                aria-label={`返回与${character.name}的视频通话`}
+                title="点击返回通话"
+            >
+                <span className="call-mini-window-overlay" />
+                <span className="call-mini-window-name">{character.name}</span>
+            </button>
+        );
+    }
 
     return (
         <div className="absolute inset-0 z-[100] flex flex-col bg-black text-white overflow-hidden call-keyboard-shift" style={keyboardOffsetStyle}>
             <CallVolumeControl />
+
+            {onMinimize && callState !== "ENDED" && (
+                <button
+                    type="button"
+                    className="call-back-btn"
+                    onClick={onMinimize}
+                    aria-label="缩小通话"
+                    title="缩小通话"
+                >
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M15 18l-6-6 6-6" />
+                    </svg>
+                </button>
+            )}
             {/* Full-screen blurred background (character avatar) */}
             <div
                 className="videocall-bg-blur"
@@ -653,12 +788,26 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
 
             {inputMode === "text" && callState !== "CONNECTING" && callState !== "ENDED" && (
                 <form
-                    className={`call-text-input-panel videocall-text-input-panel${androidTextInputOnly ? " videocall-text-input-panel-android" : ""}`}
+                    className={`call-text-input-panel videocall-text-input-panel call-text-input-row${androidTextInputOnly ? " videocall-text-input-panel-android" : ""}`}
                     onSubmit={(e) => {
                         e.preventDefault();
                         handleTextSubmit();
                     }}
                 >
+                    <button
+                        type="button"
+                        onClick={handleRegenerate}
+                        className="call-regenerate-btn"
+                        disabled={callState !== "IDLE"}
+                        aria-label="让对方重新回复"
+                        title="让对方重新回复"
+                    >
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M23 4v6h-6" />
+                            <path d="M1 20v-6h6" />
+                            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+                        </svg>
+                    </button>
                     <div className="call-text-input-shell">
                         <input
                             value={typedText}
@@ -680,6 +829,15 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
                         </button>
                     </div>
                 </form>
+            )}
+
+            {/* 按住说话提示/错误行 */}
+            {holdToTalk && inputMode === "voice" && callState !== "CONNECTING" && callState !== "ENDED" && (
+                <div className="text-center ts-12 opacity-80 px-5 relative z-[1]">
+                    {holdInput.recState === "recording" ? "松开发送"
+                        : holdInput.recState === "transcribing" ? "识别中…"
+                        : holdInput.error || "按住麦克风说话"}
+                </div>
             )}
 
             {/* Bottom controls */}
@@ -735,41 +893,72 @@ export function VideoCallScreen({ session, character, onEnd, onConnect, initiato
                     </div>
                 ) : (
                     <>
-                        {/* Row 1: mic mute / mic interrupt / camera toggle */}
-                        <button
-                            onClick={() => setIsMuted(!isMuted)}
-                            className="ui-call-btn ui-call-btn-sm ui-call-btn-muted"
-                            {...(isMuted ? { "data-checked": "" } : {})}
-                            aria-label={isMuted ? "取消静音麦克风" : "静音麦克风"}
-                            title={isMuted ? "麦克风已静音" : "麦克风开启"}
-                        >
-                            {isMuted ? (
-                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                    <line x1="1" y1="1" x2="23" y2="23" />
-                                    <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
-                                    <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2c0 .76-.13 1.48-.35 2.15" />
-                                    <line x1="12" y1="19" x2="12" y2="23" /><line x1="8" y1="23" x2="16" y2="23" />
-                                </svg>
-                            ) : (
-                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
-                                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                                    <line x1="12" y1="19" x2="12" y2="22" />
-                                </svg>
-                            )}
-                        </button>
+                        {/* Row 1: mic mute (按住说话模式下改为 Aa 切换) / mic interrupt / camera toggle */}
+                        {holdToTalk ? (
+                            <button
+                                onClick={handleInputModeToggle}
+                                className="ui-call-btn ui-call-btn-sm ui-call-btn-muted"
+                                aria-label={inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
+                            >
+                                {inputMode === "voice" ? (
+                                    <span className="ui-call-input-text-icon">Aa</span>
+                                ) : (
+                                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="22" />
+                                    </svg>
+                                )}
+                            </button>
+                        ) : (
+                            <button
+                                onClick={() => setIsMuted(!isMuted)}
+                                className="ui-call-btn ui-call-btn-sm ui-call-btn-muted"
+                                {...(isMuted ? { "data-checked": "" } : {})}
+                                aria-label={isMuted ? "取消静音麦克风" : "静音麦克风"}
+                                title={isMuted ? "麦克风已静音" : "麦克风开启"}
+                            >
+                                {isMuted ? (
+                                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <line x1="1" y1="1" x2="23" y2="23" />
+                                        <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
+                                        <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2c0 .76-.13 1.48-.35 2.15" />
+                                        <line x1="12" y1="19" x2="12" y2="23" /><line x1="8" y1="23" x2="16" y2="23" />
+                                    </svg>
+                                ) : (
+                                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="22" />
+                                    </svg>
+                                )}
+                            </button>
+                        )}
 
                         <button
-                            onClick={handleInputModeToggle}
                             className="ui-call-mic"
+                            {...(holdToTalk && inputMode === "voice" ? { style: { touchAction: "none" as const } } : {})}
                             data-state={
                                 inputMode === "text" ? "text"
+                                    : holdToTalk
+                                        ? (holdInput.recState === "recording" ? "speaking" : callState === "IDLE" ? "idle" : "busy")
                                     : callState === "USER_SPEAKING" ? "speaking"
                                     : callState === "IDLE" ? (isMuted ? "idle-muted" : "idle")
                                     : "busy"
                             }
-                            aria-label={androidTextInputOnly ? "文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
-                            title={androidTextInputOnly ? "安卓浏览器使用文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"}
+                            aria-label={
+                                holdToTalk
+                                    ? (inputMode === "text" ? "切换到语音输入" : "按住说话")
+                                    : androidTextInputOnly ? "文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"
+                            }
+                            title={
+                                holdToTalk
+                                    ? (inputMode === "text" ? "切换到语音输入" : "按住说话")
+                                    : androidTextInputOnly ? "未配置语音识别，使用文字输入" : inputMode === "voice" ? "切换到文字输入" : "切换到语音输入"
+                            }
+                            {...(holdToTalk && inputMode === "voice"
+                                ? holdInput.pressHandlers
+                                : { onClick: handleInputModeToggle })}
                         >
                             {inputMode === "text" ? (
                                 <span className="ui-call-input-text-icon">Aa</span>

@@ -15,9 +15,12 @@
     "incremental": true,
     "plugins": [{ "name": "next" }],
     "paths": {
-      "@/*": ["./*"]
+      "@/*": ["./*"],
+      "remark-cjk-friendly": ["./lib/ext/remark-cjk-friendly.ts"],
+      "@heroicons/react/24/solid": ["./lib/ext/heroicons-solid.tsx"],
+      "web-push": ["./lib/ext/web-push.ts"]
     }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "supabase/functions"]
 }

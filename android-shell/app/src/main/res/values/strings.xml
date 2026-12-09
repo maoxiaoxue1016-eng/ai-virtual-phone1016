@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">星潮</string>
+    <string name="accessibility_label">星潮·手机控制</string>
+    <string name="accessibility_description">让角色看到当前屏幕上的文字，并代替你点击、滑动。只在需要时开启，不用可以随时关掉。</string>
+</resources>

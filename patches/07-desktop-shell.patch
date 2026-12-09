@@ -1,0 +1,29 @@
+diff --git a/components/desktop-shell.tsx b/components/desktop-shell.tsx
+index dacfab1..470e2ae 100644
+--- a/components/desktop-shell.tsx
++++ b/components/desktop-shell.tsx
+@@ -5,6 +5,7 @@ import { Component, memo, useCallback, useEffect, useInsertionEffect, useLayoutE
+ import { updateStatusBarTone } from "@/lib/bg-tone";
+ import { startDiaryEntryTimerService, stopDiaryEntryTimerService } from "@/lib/diary-entry-timer-service";
+ import { startFollowUpService, stopFollowUpService } from "@/lib/follow-up-service";
++import { runOfflineCatchUp, startAutonomousScheduler, stopAutonomousScheduler } from "@/lib/autonomous-engine/scheduler";
+ import { startMomentsService, stopMomentsService } from "@/lib/moments-engine";
+ import { bgTimerCleanup } from "@/lib/bg-timer";
+ import { PhoneThemeApp } from "@/components/phone-theme-app";
+@@ -1803,6 +1804,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
+ 
+       if (cancelled) return;
+       startFollowUpService();
++      startAutonomousScheduler();
++      void runOfflineCatchUp().catch(error => console.warn("[Autonomous] offline catch-up failed", error));
+       startMomentsService();
+       startDiaryEntryTimerService();
+       const stopWeixinCloudRealtimeSync = startWeixinCloudRealtimeSync();
+@@ -1821,6 +1824,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
+       cleanupWeixinCloudRealtimeSync?.();
+       if (servicesStarted) {
+         stopFollowUpService();
++        stopAutonomousScheduler();
+         stopMomentsService();
+         stopDiaryEntryTimerService();
+       }

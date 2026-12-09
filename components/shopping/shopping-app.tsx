@@ -11,6 +11,7 @@ import {
   HeartHandshake,
   Home,
   Minus,
+  Moon,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -1217,6 +1218,31 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                     搜索新物品
                   </button>
                 </form>
+                <button
+                  type="button"
+                  onClick={enterBlackMarketFromSearch}
+                  disabled={loading || blackMarketTransition}
+                  style={{
+                    marginTop: "10px",
+                    width: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "10px 12px",
+                    borderRadius: "14px",
+                    border: "1px solid rgba(255,255,255,0.12)",
+                    background: "linear-gradient(135deg, #151515, #2b2118)",
+                    color: "#e8d6b8",
+                    cursor: loading || blackMarketTransition ? "default" : "pointer",
+                    opacity: loading || blackMarketTransition ? 0.6 : 1,
+                  }}
+                >
+                  <span style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                    <Moon size={15} />
+                    <b style={{ fontSize: "calc(13px*var(--app-text-scale,1))" }}>黑市</b>
+                  </span>
+                  <span style={{ fontSize: "calc(9px*var(--app-text-scale,1))", letterSpacing: "0.14em", opacity: 0.72 }}>BLACK MARKET</span>
+                </button>
                 <div
                   role="tablist"
                   aria-label="商品分类"

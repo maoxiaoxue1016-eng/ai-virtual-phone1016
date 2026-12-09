@@ -119,9 +119,12 @@ export async function hydrateSettingsDb(): Promise<void> {
             console.log(`[SettingsDB] Loaded: ${presets.length} presets, ${worldBooks.length} worldBooks, ${regexes.length} regexes`);
         } catch (err) {
             console.error("[SettingsDB] Failed to load from IndexedDB:", err);
-            _presets = [];
-            _worldBooks = [];
-            _regexes = [];
+            // 读取失败 ≠ 没有数据。这里绝不能把缓存当空、再标记“已加载”，
+            // 否则下一次保存预设/世界书就会拿空列表整包覆盖掉真实数据。
+            _presets = null;
+            _worldBooks = null;
+            _regexes = null;
+            throw err;
         }
     }
     _hydrated = true;

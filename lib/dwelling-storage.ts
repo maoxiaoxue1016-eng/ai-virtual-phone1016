@@ -123,9 +123,28 @@ export async function loadDwellingLayout(characterId: string): Promise<CachedLay
     return null;
 }
 
+/** List every character's dwelling layout (for storage-space scanning/cleanup). */
+export async function listDwellingLayouts(): Promise<Array<{ characterId: string; layout: DwellingLayout }>> {
+    try {
+        const rows = await db.layouts.toArray();
+        return rows.map((row) => ({ characterId: row.characterId, layout: row.data }));
+    } catch (e) {
+        console.warn("[DwellingStorage] listLayouts error:", e);
+        return [];
+    }
+}
+
+export const DWELLING_UPDATED_EVENT = "ai-phone-dwelling-updated";
+
 export async function saveDwellingLayout(characterId: string, layout: DwellingLayout): Promise<void> {
     const updatedAt = new Date().toISOString();
     _layoutCache.set(characterId, { layout, updatedAt });
+    // 角色可能在聊天里改栖所：通知正在打开的栖所页面刷新
+    if (typeof window !== "undefined") {
+        try {
+            window.dispatchEvent(new CustomEvent(DWELLING_UPDATED_EVENT, { detail: { characterId } }));
+        } catch { /* ignore */ }
+    }
     try {
         await db.layouts.put({
             characterId,

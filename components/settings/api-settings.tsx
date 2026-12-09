@@ -4,12 +4,13 @@ import { useState, useEffect, useCallback, useContext } from "react";
 import { Plus, RefreshCw, Rss, AlertCircle, FileEdit, Trash2, X, Check } from "lucide-react";
 import { SettingsContext } from "../phone-settings-app";
 import type { ApiConfig } from "@/lib/settings-types";
-import { loadApiConfigs, saveApiConfigs } from "@/lib/settings-storage";
+import { loadApiConfigs, removeApiConfigReferences, saveApiConfigs } from "@/lib/settings-storage";
 import { generateEmbedding, isEmbeddingModelName } from "@/lib/memory-embedding";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { Toggle, Input } from "@/components/ui/form";
 import { Alert } from "@/components/ui/feedback";
 import { determineBaseUrl, simpleLLMCall } from "@/lib/api-helpers";
+import { OpBridgeSettingsPanel } from "./op-bridge-settings";
 
 const DEFAULT_CONFIGS: ApiConfig[] = [
     {
@@ -98,6 +99,7 @@ export function ApiSettings() {
 
     const removeConfig = (id: string) => {
         persist(configs.filter(c => c.id !== id));
+        removeApiConfigReferences(id);
         const newFetchedModels = { ...fetchedModels };
         delete newFetchedModels[id];
         setFetchedModels(newFetchedModels);
@@ -215,6 +217,8 @@ export function ApiSettings() {
             <div className="flex items-center">
                 <h2 className="m-0 mx-2 ts-28 font-bold italic leading-none text-black">API Settings</h2>
             </div>
+
+            <OpBridgeSettingsPanel />
 
             {configs.length === 0 ? (
                 <div className="ui-empty">
@@ -359,6 +363,17 @@ export function ApiSettings() {
                                             />
                                         </div>
 
+                                        <div className="ui-toggle-row mt-1">
+                                            <span className="flex min-w-0 flex-col">
+                                                <span className="menu-label font-medium">允许角色查看密钥明文</span>
+                                                <span className="menu-desc">打开后，你在对话里要密钥时他能直接发给你；密钥会进入聊天记录和备份。默认关闭。</span>
+                                            </span>
+                                            <Toggle
+                                                checked={config.allowPlaintextKey === true}
+                                                onChange={(v) => updateConfig(config.id, { allowPlaintextKey: v })}
+                                            />
+                                        </div>
+
                                         <div className="flex flex-col gap-1">
                                             <label className="menu-desc ml-1">默认模型 (Default Model)</label>
                                             <div className="flex gap-2">
@@ -383,6 +398,25 @@ export function ApiSettings() {
                                                     />
                                                 )}
                                             </div>
+                                        </div>
+
+                                        <div className="flex flex-col gap-1">
+                                            <label className="menu-desc ml-1">思考强度</label>
+                                            <select
+                                                value={config.reasoningEffort || "default"}
+                                                onChange={(e) => updateConfig(config.id, {
+                                                    reasoningEffort: e.target.value === "default"
+                                                        ? undefined
+                                                        : e.target.value as ApiConfig["reasoningEffort"],
+                                                })}
+                                                className="ui-select"
+                                            >
+                                                <option value="default">默认（跟随模型）</option>
+                                                <option value="low">低（快、省 token）</option>
+                                                <option value="medium">中</option>
+                                                <option value="high">高（想得更久，适合复杂任务）</option>
+                                            </select>
+                                            <span className="menu-desc ml-1">仅对支持的模型生效：OpenAI、OpenRouter、Claude、Gemini。用中转站或自定义模型时如果不支持会自动忽略。</span>
                                         </div>
 
                                         <div className="flex gap-3 mt-1">

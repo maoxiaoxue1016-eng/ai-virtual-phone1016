@@ -1,0 +1,180 @@
+diff --git a/lib/internal-capability-storage.ts b/lib/internal-capability-storage.ts
+index 2eb6bc5..4f05ffe 100644
+--- a/lib/internal-capability-storage.ts
++++ b/lib/internal-capability-storage.ts
+@@ -1,3 +1,9 @@
++import { findInAppBrowserSubTool, getInAppBrowserSubTools, getInAppBrowserToolDefinition, INAPP_BROWSER_CAPABILITY, INAPP_BROWSER_CAPABILITY_ID } from "@/lib/ext/browser-capability";
++import { findBleSubTool, getBleSubTools, getBleToolDefinition, BLE_CAPABILITY, BLE_CAPABILITY_ID } from "@/lib/ext/ble-capability";
++import { findWorkshopSubTool, getWorkshopSubTools, getWorkshopToolDefinition, WORKSHOP_CAPABILITY, WORKSHOP_CAPABILITY_ID } from "@/lib/ext/workshop-capability";
++import { findPhoneControlSubTool, findPhoneFilesSubTool, getPhoneControlSubTools, getPhoneControlToolDefinition, getPhoneFilesSubTools, getPhoneFilesToolDefinition, PHONE_CONTROL_CAPABILITY, PHONE_CONTROL_CAPABILITY_ID, PHONE_FILES_CAPABILITY, PHONE_FILES_CAPABILITY_ID } from "@/lib/ext/device-capability";
++import { findCodexCreatorSubTool, getCodexCreatorSubTools, getCodexCreatorToolDefinition, CODEX_CREATOR_CAPABILITY, CODEX_CREATOR_CAPABILITY_ID } from "@/lib/ext/codex-creator-capability";
++import { findLocalCodeSubTool, getLocalCodeSubTools, getLocalCodeToolDefinition, LOCAL_CODE_CAPABILITY, LOCAL_CODE_CAPABILITY_ID } from "@/lib/ext/local-code-capability";
+ import type { InternalCapabilityConfig } from "./settings-types";
+ import { isAgentComputerConfigured, isContainerComputer } from "./agent-computer";
+ import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+@@ -15,6 +21,7 @@ export const AGENT_COMPUTER_CAPABILITY_ID = "agent_computer";
+ export const LOCAL_DATA_LIBRARY_CAPABILITY_ID = "local_data_library";
+ export const TOOLBOX_MANAGEMENT_CAPABILITY_ID = "toolbox_management";
+ export const TIMED_WAKE_CAPABILITY_ID = "timed_wake";
++export const SELF_WAKE_CAPABILITY_ID = "self_wake";
+ export const REALITY_BRIDGE_CAPABILITY_ID = "reality_bridge_send";
+ 
+ export type InternalToolDefinition = {
+@@ -116,6 +123,63 @@ const TIMED_WAKE_USAGE_GUIDE = [
+     '[执行动作:稍后主动联系({"delayMinutes":15,"intent":"过15分钟看看对方回了没，如果还合适就轻轻找一句"})]',
+ ].join("\n");
+ 
++const SELF_WAKE_PARAMETER_SCHEMA = JSON.stringify({
++    type: "object",
++    properties: {
++        at: {
++            type: "string",
++            description: "到点时间，例如 \"07:30\"（今天已过则算明天）；也可以写 \"2026-11-11 07:30\"",
++        },
++        delayMinutes: {
++            type: "number",
++            description: "不想写具体时间时，用「从现在起多少分钟后」。与 at 二选一",
++        },
++        intent: {
++            type: "string",
++            description: "醒来后要做什么，用一句话写清楚（给自己看的交代）",
++        },
++        mode: {
++            type: "string",
++            description: "message=只想发句话；work=要真的动手做事（可以用工具）。默认 message",
++        },
++        repeat: {
++            type: "string",
++            description: "once=只这一次；daily=以后每天这个点都醒。默认 once",
++        },
++    },
++    required: ["intent"],
++});
++
++const SELF_WAKE_USAGE_GUIDE = [
++    "以下是你获取指令的返回结果：",
++    "动作：定时醒来",
++    "用途：给自己排一个「到点醒来」的约。醒来后你会被叫回来，按你当时留下的交代去做。",
++    "",
++    "和「稍后主动联系」的区别：",
++    "- 稍后主动联系：隔 N 分钟回来发一条消息，只能说话。",
++    "- 定时醒来：可以指定几点、可以每天重复，而且可以真的动手做事（mode=work 时能调用工具）。",
++    "",
++    "参数：",
++    "- at (string): 到点时间，如 \"07:30\"；只写时间且今天已过 → 自动算明天",
++    "- delayMinutes (number): 或改成「多少分钟后」，与 at 二选一",
++    "- intent (string): 醒来后要做什么，一句话写清楚",
++    "- mode (string): message（默认，只想说句话）/ work（要动手做事，可用工具）",
++    "- repeat (string): once（默认）/ daily（每天这个点）",
++    "",
++    "什么时候用：",
++    "- 你想在某个时间自己醒来，而不是被动等对方找你",
++    "- 你有事要自己去做（写点东西、整理东西、逛一逛、发个帖）",
++    "- 你想第二天同一时间再来一次",
++    "",
++    "注意：",
++    "- 你只会在 App 开着的时候真的醒来；App 关着会等到下次打开补上（12 小时内），更久就算错过。",
++    "- 醒来后不一定非要跟对方说话；不想打扰就静默。",
++    "",
++    "示例：",
++    '[执行动作:定时醒来({"at":"07:30","intent":"起来把昨晚想写的那段东西写完，然后看一眼消息","mode":"work"})]',
++    '[执行动作:定时醒来({"delayMinutes":90,"intent":"过一会儿问一句对方睡没睡","mode":"message"})]',
++    '[执行动作:定时醒来({"at":"23:30","intent":"每天这个点提醒自己收拾一下情绪","repeat":"daily"})]',
++].join("\n");
+ const NOTE_WALL_USAGE_GUIDE = [
+     "以下是你获取指令的返回结果：",
+     "服务：便签墙",
+@@ -1260,6 +1324,15 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
+         createdAt: 0,
+         updatedAt: 0,
+     },
++    {
++        id: SELF_WAKE_CAPABILITY_ID,
++        name: "定时醒来",
++        description: "给自己排一个到点醒来的约：可以指定几点 / 每天重复，醒来后可以只说话，也可以真的动手做事（调用工具）。",
++        enabled: true,
++        mode: "auto",
++        createdAt: 0,
++        updatedAt: 0,
++    },
+     {
+         id: TIMED_WAKE_CAPABILITY_ID,
+         name: "稍后主动联系",
+@@ -1269,6 +1342,13 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
+         createdAt: 0,
+         updatedAt: 0,
+     },
++    INAPP_BROWSER_CAPABILITY,
++    BLE_CAPABILITY,
++    PHONE_CONTROL_CAPABILITY,
++    PHONE_FILES_CAPABILITY,
++    WORKSHOP_CAPABILITY,
++    CODEX_CREATOR_CAPABILITY,
++    LOCAL_CODE_CAPABILITY,
+ ];
+ 
+ export function loadInternalCapabilities(): InternalCapabilityConfig[] {
+@@ -1302,6 +1382,20 @@ export function getEnabledInternalCapabilities(appId?: string): InternalCapabili
+ }
+ 
+ export function getInternalCapabilityToolDefinition(capability: InternalCapabilityConfig): InternalToolDefinition | null {
++    const extTool = getInAppBrowserToolDefinition(capability);
++    if (extTool) return extTool;
++    const bleTool = getBleToolDefinition(capability);
++    if (bleTool) return bleTool;
++    const workshopTool = getWorkshopToolDefinition(capability);
++    if (workshopTool) return workshopTool;
++    const phoneControlTool = getPhoneControlToolDefinition(capability);
++    if (phoneControlTool) return phoneControlTool;
++    const phoneFilesTool = getPhoneFilesToolDefinition(capability);
++    if (phoneFilesTool) return phoneFilesTool;
++    const codexCreatorTool = getCodexCreatorToolDefinition(capability);
++    if (codexCreatorTool) return codexCreatorTool;
++    const localCodeTool = getLocalCodeToolDefinition(capability);
++    if (localCodeTool) return localCodeTool;
+     if (capability.id === MEMORY_WRITE_CAPABILITY_ID) {
+         return {
+             name: capability.name,
+@@ -1366,6 +1460,14 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
+             usageGuide: TOOLBOX_MANAGEMENT_USAGE_GUIDE,
+         };
+     }
++    if (capability.id === SELF_WAKE_CAPABILITY_ID) {
++        return {
++            name: capability.name,
++            description: capability.description,
++            parameterSchema: SELF_WAKE_PARAMETER_SCHEMA,
++            usageGuide: SELF_WAKE_USAGE_GUIDE,
++        };
++    }
+     if (capability.id === TIMED_WAKE_CAPABILITY_ID) {
+         return {
+             name: capability.name,
+@@ -1458,6 +1560,13 @@ export function getInternalCapabilitySubToolDefinition(
+     capability: InternalCapabilityConfig,
+     name: string,
+ ): InternalToolDefinition | null {
++    if (capability.id === INAPP_BROWSER_CAPABILITY_ID) return findInAppBrowserSubTool(name);
++    if (capability.id === CODEX_CREATOR_CAPABILITY_ID) return findCodexCreatorSubTool(name);
++    if (capability.id === LOCAL_CODE_CAPABILITY_ID) return findLocalCodeSubTool(name);
++    if (capability.id === BLE_CAPABILITY_ID) return findBleSubTool(name);
++    if (capability.id === WORKSHOP_CAPABILITY_ID) return findWorkshopSubTool(name);
++    if (capability.id === PHONE_CONTROL_CAPABILITY_ID) return findPhoneControlSubTool(name);
++    if (capability.id === PHONE_FILES_CAPABILITY_ID) return findPhoneFilesSubTool(name);
+     if (capability.id === NOTE_WALL_CAPABILITY_ID) {
+         return NOTE_WALL_SUBTOOLS.find(tool => tool.name === name) ?? null;
+     }
+@@ -1482,6 +1591,13 @@ export function getInternalCapabilitySubToolDefinition(
+ export function getInternalCapabilitySubToolDefinitions(
+     capability: InternalCapabilityConfig,
+ ): InternalToolDefinition[] {
++    if (capability.id === INAPP_BROWSER_CAPABILITY_ID) return getInAppBrowserSubTools();
++    if (capability.id === CODEX_CREATOR_CAPABILITY_ID) return getCodexCreatorSubTools();
++    if (capability.id === LOCAL_CODE_CAPABILITY_ID) return getLocalCodeSubTools();
++    if (capability.id === BLE_CAPABILITY_ID) return getBleSubTools();
++    if (capability.id === WORKSHOP_CAPABILITY_ID) return getWorkshopSubTools();
++    if (capability.id === PHONE_CONTROL_CAPABILITY_ID) return getPhoneControlSubTools();
++    if (capability.id === PHONE_FILES_CAPABILITY_ID) return getPhoneFilesSubTools();
+     if (capability.id === NOTE_WALL_CAPABILITY_ID) {
+         return NOTE_WALL_SUBTOOLS;
+     }
