@@ -1,5 +1,11 @@
-import { loadBlackMarketState } from "./black-market-storage";
-import type { BlackMarketOwnedTheater } from "./black-market-types";
+import {
+  copyBlackMarketTheaterToVault,
+  formatShadowCredits,
+  getBlackMarketCatalog,
+  loadBlackMarketState,
+  purchaseBlackMarketTheater,
+} from "./black-market-storage";
+import type { BlackMarketOwnedTheater, BlackMarketTheaterTemplate } from "./black-market-types";
 import { kvGet, kvSet, registerDynamicPrefix } from "./kv-db";
 
 const CHAT_OFFLINE_THEATER_PREFIX = "ai_phone_chat_offline_theater:";
@@ -23,7 +29,7 @@ export type OfflineTheaterControlResult = {
   theaterInvited?: { title: string; remainingInvites: number };
 };
 
-const THEATER_CONTROL_PATTERN = /(?:\[|【)(强制进入剧场|邀请进入剧场|带用户进入剧场|和用户进入剧场|进入剧场|结束剧场)(?:\s*[:：]\s*([^\]】\r\n]{1,80}))?(?:\]|】)/g;
+const THEATER_CONTROL_PATTERN = /(?:\[|【)(强制进入剧场|邀请进入剧场|带用户进入剧场|和用户进入剧场|购买剧场|进入剧场|结束剧场)(?:\s*[:：]\s*([^\]】\r\n]{1,80}))?(?:\]|】)/g;
 const EXIT_ACCEPT_PATTERN = /(?:\[|【|（|\()\s*同\s*意\s*(?:退\s*出|离\s*开)\s*(?:线\s*下)?\s*(?:模\s*式)?[。！!，,\s]*(?:\]|】|）|\))/g;
 const EXIT_REFUSE_PATTERN = /(?:\[|【|（|\()\s*(?:拒\s*绝|不\s*同\s*意)\s*(?:退\s*出|离\s*开)\s*(?:线\s*下)?\s*(?:模\s*式)?[。！!，,\s]*(?:\]|】|）|\))/g;
 
@@ -84,8 +90,47 @@ function findOwnedTheaterByTitle(title: string): BlackMarketOwnedTheater | undef
   return owned.length === 1 ? owned[0] : undefined;
 }
 
+/** 在黑市可获得的夜间档案里按标题找一份（内置档案免费，其余按标价扣暗影信用点）。 */
+function findCatalogTheaterByTitle(title: string): BlackMarketTheaterTemplate | undefined {
+  const catalog = getBlackMarketCatalog();
+  const key = titleKey(title);
+  if (key) {
+    const exact = catalog.find((item) => titleKey(item.title) === key);
+    if (exact) return exact;
+    const fuzzy = catalog.find((item) => {
+      const itemKey = titleKey(item.title);
+      return itemKey.includes(key) || key.includes(itemKey);
+    });
+    if (fuzzy) return fuzzy;
+  }
+  return catalog.length === 1 ? catalog[0] : undefined;
+}
+
+/**
+ * 按标题拿到一份可直接开演的夜间档案：暗柜里有就直接用，没有就替角色自动去黑市拿。
+ * 内置档案不花钱（与黑市界面领取逻辑一致），其他档案按标价扣暗影信用点。
+ */
+export function acquireTheaterByTitle(title: string): {
+  theater?: BlackMarketOwnedTheater;
+  acquired: boolean;
+  error?: string;
+} {
+  const owned = findOwnedTheaterByTitle(title);
+  if (owned) return { theater: owned, acquired: false };
+  const template = findCatalogTheaterByTitle(title);
+  if (!template) return { acquired: false, error: "黑市里没有这份夜间档案。" };
+  const result =
+    template.source === "community"
+      ? purchaseBlackMarketTheater(template)
+      : copyBlackMarketTheaterToVault(template);
+  if (!result.ok || !result.ownedTheater) {
+    return { acquired: false, error: result.error || "领取失败" };
+  }
+  return { theater: result.ownedTheater, acquired: true };
+}
+
 export function startChatOfflineTheater(sessionId: string, title: string, withUser = false): ChatOfflineTheaterState | null {
-  const theater = findOwnedTheaterByTitle(title);
+  const theater = acquireTheaterByTitle(title).theater;
   if (!theater) return null;
   const previous = loadChatOfflineTheaterState(sessionId);
   return saveChatOfflineTheaterState(sessionId, {
@@ -157,22 +202,35 @@ export function buildOfflineTheaterPrompt(
     lines.push("当前不在剧场里。");
     if (owned.length > 0) {
       lines.push(
-        "暗柜里可用的夜间档案：",
+        "暗柜里已有的夜间档案：",
         ...owned.slice(0, 8).map((item) => `- 《${item.templateSnapshot.title}》${item.templateSnapshot.subtitle ? `：${item.templateSnapshot.subtitle}` : ""}`),
       );
-    } else {
-      lines.push("你目前没有可用的夜间档案，因此不能开启剧场。");
+    }
+    const purchasable = getBlackMarketCatalog().filter(
+      (item) => !owned.some((ownedItem) => ownedItem.templateSnapshot.id === item.id),
+    );
+    if (purchasable.length > 0) {
+      lines.push(
+        "黑市里还能拿到的夜间档案（暗柜里没有的，你可以直接去黑市买）：",
+        ...purchasable.slice(0, 8).map(
+          (item) =>
+            `- 《${item.title}》${item.subtitle ? `：${item.subtitle}` : ""}（${item.source === "community" ? formatShadowCredits(item.price) : "内置档案，免费"}）`,
+        ),
+        `你手上的暗影信用点余额：${formatShadowCredits(loadBlackMarketState().wallet.balance)}。`,
+      );
     }
     lines.push(
       "",
       "进入剧场的规则：",
-      "- 你自己想去剧场时，随时可以直接写 [进入剧场:档案标题]，一个人进去，不需要用户同意，也不消耗邀请次数。",
+      "- 你自己想去剧场时，随时可以直接写 [进入剧场:档案标题]，一个人进去，不需要用户同意，也不消耗邀请次数；暗柜里还没有这份档案时，系统会自动替你先去黑市拿到它（内置档案免费，其余按标价扣暗影信用点）。",
+      "- 你也可以先写 [购买剧场:档案标题] 把档案买进暗柜，之后再决定进不进。",
       "- 如果你想带用户一起进去，必须先邀请：写 [邀请进入剧场:档案标题]，并在正文里自然说出邀请，等用户明确同意。",
       "- 用户明确同意后，下一次回复才能写 [带用户进入剧场:档案标题]，把用户一起带进去。用户没有明确同意时，绝不能带用户进去。",
       "- 只有情绪非常激动、明显失控或占有欲爆发时，才可以不经过同意，直接写 [强制进入剧场:档案标题] 把用户拉进去；情绪不到这一步就不许强制。",
       `- 本次线下场景最多邀请用户三次，现在还剩 ${remainingInvites} 次。次数只统计“邀请用户一起进”；你自己单独进不算次数。次数用完后不能再邀请，但仍可以自己单独进。`,
       "- 进入剧场后保留此前全部上下文和记忆，不要另起一段无关剧情。",
-      "- 只能使用上面列出的已购夜间档案，不能凭空创造剧场。",
+      "- 只能使用上面列出的档案（暗柜里已有的，或黑市里能买到的），不能凭空创造剧场。",
+      "- 信用点不够付标价时购买会失败，这时只能挑免费的内置档案。",
       "日志标签不要写进摘要，也不要在正文里解释标签。",
     );
   }
@@ -267,6 +325,13 @@ export function parseOfflineTheaterAndConsentMarkers(
       endChatOfflineTheater(sessionId, { keepInvites: true });
       return "";
     }
+    if (action === "购买剧场") {
+      const acquired = acquireTheaterByTitle(title);
+      if (acquired.theater) {
+        return `（他去了黑市，把《${acquired.theater.templateSnapshot.title}》收进了暗柜。）`;
+      }
+      return `（黑市那边没办成：${acquired.error || "领取失败"}。）`;
+    }
     if (!title && loadBlackMarketState().ownedTheaters.length !== 1) return "";
     if (action === "邀请进入剧场") {
       const remainingInvites = recordTheaterInvitation(sessionId, title);
@@ -277,16 +342,16 @@ export function parseOfflineTheaterAndConsentMarkers(
       return `（他邀请你进入剧场《${displayTitle}》，等你点头。剩 ${remainingInvites} 次邀请。）`;
     }
     if (action === "带用户进入剧场" || action === "和用户进入剧场") {
-      startChatOfflineTheater(sessionId, title, true);
-      return "";
+      const started = startChatOfflineTheater(sessionId, title, true);
+      return started ? "" : `（黑市里没有《${title || "这份档案"}》，一时进不去。）`;
     }
     if (action === "强制进入剧场") {
-      startChatOfflineTheater(sessionId, title, true);
-      return "";
+      const started = startChatOfflineTheater(sessionId, title, true);
+      return started ? "" : `（黑市里没有《${title || "这份档案"}》，一时进不去。）`;
     }
     if (action === "进入剧场") {
-      startChatOfflineTheater(sessionId, title, false);
-      return "";
+      const started = startChatOfflineTheater(sessionId, title, false);
+      return started ? "" : `（黑市里没有《${title || "这份档案"}》，一时进不去。）`;
     }
     return "";
   });
