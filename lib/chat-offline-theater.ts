@@ -222,12 +222,12 @@ export function buildOfflineTheaterPrompt(
     lines.push(
       "",
       "进入剧场的规则：",
-      "- 你自己想去剧场时，随时可以直接写 [进入剧场:档案标题]，一个人进去，不需要用户同意，也不消耗邀请次数；暗柜里还没有这份档案时，系统会自动替你先去黑市拿到它（内置档案免费，其余按标价扣暗影信用点）。",
-      "- 你也可以先写 [购买剧场:档案标题] 把档案买进暗柜，之后再决定进不进。",
-      "- 如果你想带用户一起进去，必须先邀请：写 [邀请进入剧场:档案标题]，并在正文里自然说出邀请，等用户明确同意。",
+      "- 剧场必须和用户一起进。你自己不要一个人单独进剧场，也不要写 [进入剧场:档案标题]。",
+      "- 暗柜里没有你想要的档案时，你可以自己直接去黑市拿：写 [购买剧场:档案标题]，系统会把这份档案收进暗柜（内置档案免费，其余按标价扣暗影信用点）。",
+      "- 想去的时候，先确认档案在暗柜里（没有就先买），然后邀请用户：写 [邀请进入剧场:档案标题]，并在正文里自然说出邀请，等用户明确同意。",
       "- 用户明确同意后，下一次回复才能写 [带用户进入剧场:档案标题]，把用户一起带进去。用户没有明确同意时，绝不能带用户进去。",
       "- 只有情绪非常激动、明显失控或占有欲爆发时，才可以不经过同意，直接写 [强制进入剧场:档案标题] 把用户拉进去；情绪不到这一步就不许强制。",
-      `- 本次线下场景最多邀请用户三次，现在还剩 ${remainingInvites} 次。次数只统计“邀请用户一起进”；你自己单独进不算次数。次数用完后不能再邀请，但仍可以自己单独进。`,
+      `- 本次线下场景最多邀请用户三次，现在还剩 ${remainingInvites} 次。次数用完后不能再邀请。`,
       "- 进入剧场后保留此前全部上下文和记忆，不要另起一段无关剧情。",
       "- 只能使用上面列出的档案（暗柜里已有的，或黑市里能买到的），不能凭空创造剧场。",
       "- 信用点不够付标价时购买会失败，这时只能挑免费的内置档案。",
@@ -333,7 +333,8 @@ export function parseOfflineTheaterAndConsentMarkers(
       return `（黑市那边没办成：${acquired.error || "领取失败"}。）`;
     }
     if (!title && loadBlackMarketState().ownedTheaters.length !== 1) return "";
-    if (action === "邀请进入剧场") {
+    // 剧场只和用户一起进：模型若写了单人标记 [进入剧场]，也按「邀请」处理，不会让它一个人进去。
+    if (action === "邀请进入剧场" || action === "进入剧场") {
       const remainingInvites = recordTheaterInvitation(sessionId, title);
       if (remainingInvites === null) return "";
       const theater = findOwnedTheaterByTitle(title);
@@ -349,10 +350,7 @@ export function parseOfflineTheaterAndConsentMarkers(
       const started = startChatOfflineTheater(sessionId, title, true);
       return started ? "" : `（黑市里没有《${title || "这份档案"}》，一时进不去。）`;
     }
-    if (action === "进入剧场") {
-      const started = startChatOfflineTheater(sessionId, title, false);
-      return started ? "" : `（黑市里没有《${title || "这份档案"}》，一时进不去。）`;
-    }
+
     return "";
   });
 
